@@ -70,6 +70,20 @@ The script builds a release binary and installs it for the current user:
 
 It is safe to re-run for updates, even while GitBro is open. Then start it from your launcher, or run `gitbro [path-to-repo]`.
 
+### Windows
+
+You need a Rust toolchain ([rustup](https://rustup.rs)) and [Git for Windows](https://git-scm.com/download/win). In PowerShell:
+
+```powershell
+git clone https://github.com/pixelriot/GitBro.git
+cd GitBro
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+The script installs `gitbro.exe` to `%LOCALAPPDATA%\Programs\GitBro`, adds a GitBro entry to the Start menu and that folder to your user `PATH` (skip this with `-NoPath`). Re-running it updates GitBro, also while it is open.
+
+GitBro's own sign-in dialog is not available on Windows yet; logins go through the Git Credential Manager that comes with Git for Windows.
+
 To only try it: `cargo run --release -- /path/to/repo`.
 
 ## Keys

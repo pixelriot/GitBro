@@ -548,6 +548,13 @@ fn run(path: &Path, args: &[&str]) -> Result<String> {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
         .stdin(Stdio::null());
+    // A window app starting git on Windows would otherwise flash a console window each time.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
     if let Some(askpass) = ASKPASS.get() {
         cmd.env("GIT_ASKPASS", &askpass.exe)
             .env("SSH_ASKPASS", &askpass.exe)
@@ -948,6 +955,8 @@ mod tests {
         // The functions under test run plain `git`, so they need an identity of their own.
         sh(dir, &["config", "user.name", "T"]);
         sh(dir, &["config", "user.email", "t@t"]);
+        // Byte-exact checkouts, also where the system config sets it (Git for Windows).
+        sh(dir, &["config", "core.autocrlf", "false"]);
         commit(dir, "a.txt", "1\n");
     }
 
@@ -1019,7 +1028,17 @@ mod tests {
         repo(&a);
         sh(&a, &["remote", "add", "origin", bare.to_str().unwrap()]);
         push(&a, false).unwrap(); // no upstream yet: sets it
-        sh(&root, &["clone", "-q", bare.to_str().unwrap(), "b"]);
+        sh(
+            &root,
+            &[
+                "clone",
+                "-q",
+                "-c",
+                "core.autocrlf=false",
+                bare.to_str().unwrap(),
+                "b",
+            ],
+        );
         (root, a, b)
     }
 
@@ -1338,7 +1357,8 @@ mod tests {
     fn commit_takes_everything_and_amend_rewrites_the_last_commit() {
         let dir = scratch("commit");
         repo(&dir);
-        fs::write(dir.join("new file *.txt"), "n\n").unwrap(); // spaces and a glob character
+        // Spaces and a glob character; `*` would be one too, but Windows forbids it in names.
+        fs::write(dir.join("new file [x].txt"), "n\n").unwrap();
         fs::remove_file(dir.join("a.txt")).unwrap();
 
         assert!(
@@ -1360,7 +1380,7 @@ mod tests {
         let paths: Vec<_> = d.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(
             paths,
-            ["a.txt", "new file *.txt"],
+            ["a.txt", "new file [x].txt"],
             "the deletion and the new file are both in"
         );
 

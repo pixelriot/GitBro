@@ -1,3 +1,6 @@
+// A release build on Windows is a window app, without a console window next to it.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 mod askpass;
 mod fx;
 mod git;
@@ -3656,6 +3659,10 @@ fn status_bar(s: &GitBro, k: &Kit, t: Theme) -> El {
 // ---------------------------------------------------------------------------
 
 fn state_dir() -> Option<PathBuf> {
+    // %LOCALAPPDATA%: HOME is set in some Windows shells (Git Bash) but not from the Start menu.
+    #[cfg(windows)]
+    let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?;
+    #[cfg(not(windows))]
     let base = std::env::var_os("XDG_STATE_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))?;

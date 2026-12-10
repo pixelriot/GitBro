@@ -8,16 +8,22 @@
 //!
 //! The socket sits in a directory only this user can enter, since whoever reaches it can put
 //! a password prompt in front of the user.
+//!
+//! Elsewhere than on Unix there is no dialog yet: `listen` fails, and git asks through its
+//! own credential helper (on Windows the Git Credential Manager) or fails with a hint.
 
+#[cfg(unix)]
 use std::{
     io::{Read, Write},
     os::unix::{
         fs::DirBuilderExt,
         net::{UnixListener, UnixStream},
     },
+    time::Duration,
+};
+use std::{
     path::{Path, PathBuf},
     sync::mpsc,
-    time::Duration,
 };
 
 /// Set on git's environment; its presence turns the GitBro binary into the askpass helper.
@@ -25,9 +31,11 @@ pub const SOCKET_ENV: &str = "GITBRO_ASKPASS_SOCKET";
 
 /// Leads a reply that carries an answer. A reply without it means the user cancelled, so an
 /// empty answer (an SSH key without passphrase) stays distinct from a cancel.
+#[cfg(unix)]
 const ANSWER: u8 = 1;
 
 /// A prompt waiting for the user. Dropping it unanswered counts as a cancel.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub struct Request {
     pub prompt: String,
     reply: mpsc::Sender<Option<String>>,
@@ -63,6 +71,7 @@ pub fn run_if_helper() {
 }
 
 /// Sends `prompt` to the window listening on `socket` and waits for the user's answer.
+#[cfg(unix)]
 fn ask(socket: &Path, prompt: &str) -> std::io::Result<Option<String>> {
     let mut stream = UnixStream::connect(socket)?;
     stream.write_all(prompt.as_bytes())?;
@@ -75,8 +84,29 @@ fn ask(socket: &Path, prompt: &str) -> std::io::Result<Option<String>> {
     })
 }
 
+#[cfg(not(unix))]
+fn ask(_socket: &Path, _prompt: &str) -> std::io::Result<Option<String>> {
+    Err(unsupported())
+}
+
+#[cfg(not(unix))]
+fn unsupported() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the sign-in dialog needs Unix sockets",
+    )
+}
+
 /// Starts listening for prompts and returns the socket path for git's environment.
 /// `on_request` runs on a background thread, once per prompt, one prompt at a time.
+#[cfg(not(unix))]
+pub fn listen(_on_request: impl Fn(Request) + Send + 'static) -> std::io::Result<PathBuf> {
+    Err(unsupported())
+}
+
+/// Starts listening for prompts and returns the socket path for git's environment.
+/// `on_request` runs on a background thread, once per prompt, one prompt at a time.
+#[cfg(unix)]
 pub fn listen(on_request: impl Fn(Request) + Send + 'static) -> std::io::Result<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -99,6 +129,7 @@ pub fn listen(on_request: impl Fn(Request) + Send + 'static) -> std::io::Result<
     Ok(socket)
 }
 
+#[cfg(unix)]
 fn serve(mut stream: UnixStream, on_request: &impl Fn(Request)) -> std::io::Result<()> {
     // A client that never finishes its prompt must not block the next one forever.
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -194,6 +225,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn round_trip_answer_and_cancel() {
         let socket = listen(|req: Request| {

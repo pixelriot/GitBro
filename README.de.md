@@ -72,6 +72,20 @@ Das Skript baut eine Release-Version und installiert sie für den aktuellen Benu
 
 Du kannst es jederzeit für Updates erneut ausführen, auch bei laufendem GitBro. Starten über den Launcher oder mit `gitbro [Pfad-zum-Repo]`.
 
+### Windows
+
+Du brauchst eine Rust-Toolchain ([rustup](https://rustup.rs)) und [Git for Windows](https://git-scm.com/download/win). In PowerShell:
+
+```powershell
+git clone https://github.com/pixelriot/GitBro.git
+cd GitBro
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+Das Skript installiert `gitbro.exe` nach `%LOCALAPPDATA%\Programs\GitBro`, legt einen GitBro-Eintrag im Startmenü an und nimmt den Ordner in deinen Benutzer-`PATH` auf (mit `-NoPath` nicht). Erneut ausgeführt aktualisiert es GitBro, auch bei laufendem GitBro.
+
+GitBros eigener Anmeldedialog fehlt unter Windows noch; Logins laufen über den Git Credential Manager, den Git for Windows mitbringt.
+
 Nur ausprobieren: `cargo run --release -- /pfad/zum/repo`.
 
 ## Tastenkürzel
