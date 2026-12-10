@@ -871,11 +871,32 @@ pub fn delete_branch(path: &Path, name: &str) -> Result<String> {
     run(path, &["branch", "-D", name])
 }
 
-/// Number of commits that exist only on this local branch, i.e. that no other branch, remote
-/// branch, tag or HEAD can reach. Those are the ones deleting the branch would orphan.
-pub fn unique_commits(path: &Path, name: &str) -> Result<usize> {
+/// Deletes the remote branch behind the remote-tracking branch `name` ("origin/feature") on
+/// its remote, for everyone who uses that remote, and the remote-tracking branch with it.
+pub fn delete_remote_branch(path: &Path, name: &str) -> Result<String> {
     let repo = Repository::discover(path).context("No Git repository found")?;
-    let own = format!("refs/heads/{name}");
+    // Asked of git rather than split at the first '/': remote names may contain one too.
+    let remote = repo
+        .branch_remote_name(&format!("refs/remotes/{name}"))
+        .with_context(|| format!("No remote found for {name}"))?;
+    let remote = remote.as_str().context("The remote's name is not UTF-8")?;
+    let branch = name
+        .strip_prefix(remote)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .with_context(|| format!("{name} is not a branch of {remote}"))?;
+    run(path, &["push", remote, "--delete", branch])
+}
+
+/// Number of commits that exist only on this branch, i.e. that no other branch, remote
+/// branch, tag or HEAD can reach. Those are the ones deleting the branch would orphan.
+/// `remote` names a remote-tracking branch such as "origin/feature".
+pub fn unique_commits(path: &Path, name: &str, remote: bool) -> Result<usize> {
+    let repo = Repository::discover(path).context("No Git repository found")?;
+    let own = if remote {
+        format!("refs/remotes/{name}")
+    } else {
+        format!("refs/heads/{name}")
+    };
     let tip = repo.find_reference(&own)?.peel_to_commit()?.id();
     let mut walk = repo.revwalk()?;
     walk.push(tip)?;
@@ -1055,6 +1076,33 @@ mod tests {
         assert_eq!(snap.commits.len(), 2);
         assert_eq!(snap.local[0].behind, 0);
         assert!(sync(&b).unwrap().contains("up to date"));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn remote_branches_can_be_deleted_on_the_remote() {
+        let (root, a, b) = remote_pair("remote-delete");
+        sh(&a, &["switch", "-q", "-c", "feature"]);
+        commit(&a, "f.txt", "f\n");
+        sh(&a, &["push", "-q", "origin", "feature"]);
+        sh(&b, &["fetch", "-q"]);
+        assert_eq!(
+            unique_commits(&b, "origin/feature", true).unwrap(),
+            1,
+            "the commit exists nowhere else in b"
+        );
+
+        delete_remote_branch(&b, "origin/feature").unwrap();
+        let has_feature = |dir: &Path| {
+            load(dir)
+                .unwrap()
+                .remote
+                .iter()
+                .any(|r| r.name == "origin/feature")
+        };
+        assert!(!has_feature(&b), "the remote-tracking branch goes too");
+        sh(&a, &["fetch", "-q", "--prune"]);
+        assert!(!has_feature(&a), "gone on the remote itself");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1581,10 +1629,10 @@ mod tests {
 
         commit(&dir, "f.txt", "f\n");
         checkout(&dir, "main", false).unwrap();
-        assert_eq!(unique_commits(&dir, "feature").unwrap(), 1);
+        assert_eq!(unique_commits(&dir, "feature", false).unwrap(), 1);
         merge(&dir, "feature").unwrap();
         assert_eq!(
-            unique_commits(&dir, "feature").unwrap(),
+            unique_commits(&dir, "feature", false).unwrap(),
             0,
             "merged branches lose nothing"
         );

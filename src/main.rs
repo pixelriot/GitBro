@@ -18,7 +18,7 @@ use rune::{
     Align, AppSpec, Color, Cursor, Cx, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Shape, TextEdit,
     TextStyle, Transition, Tx, Waker, canvas, col, el, icon, row, text,
 };
-use rune_kit::{Kit, Menu, MenuItem, Placement, TextArea, TextInput};
+use rune_kit::{Kit, TextArea, TextInput, Tooltip};
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -36,8 +36,6 @@ const NODE: f32 = 6.0;
 const BAR: f32 = 2.0;
 const SIDEBAR_W: f32 = 240.0;
 const FILES_SIDEBAR_W: f32 = 320.0;
-const BRANCH_MENU_W: f32 = 200.0;
-const ROW_BUTTON: f32 = 26.0;
 const STATUS_H: f32 = 28.0;
 const MAX_RECENT: usize = 10;
 
@@ -54,13 +52,6 @@ struct BranchRef {
     remote: bool,
 }
 
-/// What an open ⋯ menu belongs to.
-#[derive(Clone, PartialEq)]
-enum MenuTarget {
-    Branch(BranchRef),
-    Stash(usize),
-}
-
 #[derive(Clone)]
 enum DialogKind {
     /// Branches off HEAD, which is the branch named `from`.
@@ -73,10 +64,12 @@ enum DialogKind {
         files: usize,
         merging: bool,
     },
-    /// `unique` is the number of commits only this branch has.
+    /// `unique` is the number of commits only this branch has. A `remote` branch such as
+    /// "origin/feature" is deleted on its remote.
     DeleteBranch {
         name: String,
         unique: usize,
+        remote: bool,
     },
     DropStash {
         index: usize,
@@ -160,8 +153,12 @@ pub(crate) struct GitBro {
     kit: Kit,
     detail: Option<DetailView>,
     recent: Vec<PathBuf>,
+    /// The repository picker is open.
     recent_open: bool,
-    menu: Option<MenuTarget>,
+    /// The picker's row that Return opens; moved with the arrow keys.
+    recent_sel: usize,
+    /// The icon button whose tooltip shows, by element key.
+    tip: Option<String>,
     dialog: Option<DialogState>,
     login: Option<Login>,
     about_open: bool,
@@ -220,7 +217,8 @@ fn init() -> GitBro {
         detail: None,
         recent: load_recent(),
         recent_open: false,
-        menu: None,
+        recent_sel: 0,
+        tip: None,
         dialog: None,
         login: None,
         about_open: false,
@@ -342,17 +340,6 @@ impl GitBro {
                 self.selected_branch = None;
             }
         }
-        if let Some(MenuTarget::Branch(sel)) = &self.menu {
-            let list = if sel.remote {
-                &snapshot.remote
-            } else {
-                &snapshot.local
-            };
-            let stale = !list.iter().any(|b| b.name == sel.name);
-            if stale {
-                self.menu = None;
-            }
-        }
         // A refresh of the open repository must not put a removed entry back.
         // Recording happens when the open repository changes.
         let switching = self
@@ -364,11 +351,6 @@ impl GitBro {
             self.history_epoch += 1;
             self.detail_epoch += 1;
             self.diff_epoch += 1;
-        }
-        if let Some(MenuTarget::Stash(index)) = self.menu
-            && index >= snapshot.stashes.len()
-        {
-            self.menu = None;
         }
         self.snapshot = Some(snapshot);
         self.history_version += 1;
@@ -383,7 +365,6 @@ impl GitBro {
         self.selected = None;
         self.selected_branch = None;
         self.detail = None;
-        self.menu = None;
         self.end_amend();
         self.commit.focused = false;
         self.history_epoch += 1;
@@ -507,7 +488,6 @@ impl GitBro {
         };
         // The modal owns the keyboard while it is open.
         self.commit.focused = false;
-        self.menu = None;
         self.recent_open = false;
         self.dialog = Some(DialogState { kind, input });
     }
@@ -549,6 +529,15 @@ impl GitBro {
                     git::stash_push(p, &text)
                 });
             }
+            DialogKind::DeleteBranch {
+                name, remote: true, ..
+            } => {
+                self.run(
+                    "Deleting branch on the remote…",
+                    OpKind::Plain,
+                    move |p| git::delete_remote_branch(p, &name),
+                );
+            }
             DialogKind::DeleteBranch { name, .. } => {
                 self.run("Deleting branch…", OpKind::Plain, move |p| {
                     git::delete_branch(p, &name)
@@ -562,7 +551,7 @@ impl GitBro {
         }
     }
 
-    /// "New branch…" in the ⋯ menu of the current branch: the new one starts right here.
+    /// "New branch…" on the current branch in the sidebar: the new one starts right here.
     fn ask_new_branch(&mut self) {
         let Some(from) = self.head_name().map(str::to_owned) else {
             return;
@@ -582,10 +571,14 @@ impl GitBro {
         self.open_dialog(DialogKind::Discard { files, merging });
     }
 
-    fn ask_delete_branch(&mut self, name: String) {
+    fn ask_delete_branch(&mut self, name: String, remote: bool) {
         let Some(path) = self.path() else { return };
-        match git::unique_commits(&path, &name) {
-            Ok(unique) => self.open_dialog(DialogKind::DeleteBranch { name, unique }),
+        match git::unique_commits(&path, &name, remote) {
+            Ok(unique) => self.open_dialog(DialogKind::DeleteBranch {
+                name,
+                unique,
+                remote,
+            }),
             Err(err) => self.fail(format!("{err:#}")),
         }
     }
@@ -607,7 +600,6 @@ impl GitBro {
         self.selected_branch = None;
         self.detail = None;
         self.recent_open = false;
-        self.menu = None;
         self.end_amend();
         self.commit.focused = false;
         self.detail_epoch += 1;
@@ -641,6 +633,46 @@ impl GitBro {
         self.recent.retain(|p| p != path);
         if self.recent.len() != len {
             save_recent(&self.recent);
+        }
+        self.recent_sel = self.recent_sel.min(self.recent.len().saturating_sub(1));
+    }
+
+    /// Opens the repository picker with the first repository other than the open one chosen,
+    /// since switching is what it is usually opened for.
+    fn show_recent(&mut self) {
+        let current = self.snapshot.as_ref().map(|s| &s.path);
+        self.recent_sel = self
+            .recent
+            .iter()
+            .position(|p| Some(p) != current)
+            .unwrap_or(0);
+        // The modal owns the keyboard while it is open.
+        self.commit.focused = false;
+        self.recent_open = true;
+    }
+
+    fn toggle_recent(&mut self) {
+        if self.recent_open {
+            self.recent_open = false;
+        } else {
+            self.show_recent();
+        }
+    }
+
+    fn step_recent(&mut self, delta: isize, tx: &mut Tx) {
+        let Some(last) = self.recent.len().checked_sub(1) else {
+            return;
+        };
+        self.recent_sel = (self.recent_sel as isize + delta).clamp(0, last as isize) as usize;
+        tx.scroll_into_view_in(
+            "recent-scroll",
+            format!("picker-recent-{}", self.recent_sel),
+        );
+    }
+
+    fn open_recent_selected(&mut self) {
+        if let Some(path) = self.recent.get(self.recent_sel).cloned() {
+            self.open_path(path);
         }
     }
 
@@ -816,7 +848,7 @@ impl GitBro {
         }
     }
 
-    /// Esc: closes a dialog or menu first, then the status details, then the diff view.
+    /// Esc: closes a dialog or the repository picker first, then the status details, then the diff view.
     fn close_detail(&mut self, tx: &mut Tx) {
         if self.about_open {
             self.about_open = false;
@@ -825,9 +857,8 @@ impl GitBro {
         if self.dialog.is_some() {
             return self.close_dialog();
         }
-        if self.recent_open || self.menu.is_some() {
+        if self.recent_open {
             self.recent_open = false;
-            self.menu = None;
         } else if self.status_open {
             self.status_open = false;
         } else {
@@ -850,9 +881,8 @@ impl GitBro {
         }
     }
 
-    fn close_menus(&mut self) {
+    fn close_picker(&mut self) {
         self.recent_open = false;
-        self.menu = None;
     }
 
     /// Shows a login prompt from git or ssh, or queues it behind the one already open.
@@ -885,7 +915,6 @@ impl GitBro {
         if let Some(input) = self.dialog.as_mut().and_then(|d| d.input.as_mut()) {
             input.focused = false;
         }
-        self.menu = None;
         self.recent_open = false;
         self.login = Some(Login {
             request,
@@ -954,8 +983,7 @@ fn dialog_edit(s: &mut GitBro) -> &mut TextEdit {
 fn commit_field_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
     // A focused Rune text field takes Command chords before the window's key handler.
     if ev.is_command('r') {
-        s.recent_open = !s.recent_open;
-        s.menu = None;
+        s.toggle_recent();
         return true;
     }
     if ev.is_command('o') {
@@ -1028,8 +1056,7 @@ fn on_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
         };
     }
     if ev.is_command('r') {
-        s.recent_open = !s.recent_open;
-        s.menu = None;
+        s.toggle_recent();
         return true;
     }
     if ev.is_command('o') {
@@ -1039,6 +1066,17 @@ fn on_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
     if !plain {
         return false;
+    }
+    // The repository picker takes the arrows and Return; Esc closes it like any modal.
+    if s.recent_open {
+        match ev.key {
+            Key::Down => s.step_recent(1, tx),
+            Key::Up => s.step_recent(-1, tx),
+            Key::Enter => s.open_recent_selected(),
+            Key::Escape => s.close_picker(),
+            _ => return false,
+        }
+        return true;
     }
     match ev.key {
         Key::Down => {
@@ -1266,7 +1304,7 @@ fn view(s: &GitBro, cx: &mut Cx<GitBro>) -> El {
         .child(status_bar(s, k, t));
 
     if s.recent_open {
-        recent_menu(s, k, t, &mut layers);
+        recent_picker(s, k, t, &mut layers);
     }
     if s.dialog.is_some() {
         dialog_view(s, k, t, &mut layers);
@@ -1517,11 +1555,8 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
         .and_then(|s| s.local.iter().find(|b| b.is_head))
         .map_or((0, 0), |b| (b.ahead, b.behind));
 
-    let repo_button = tool_button_bold(k, t, &ic::FOLDER, name, true, |s| {
-        s.recent_open = true;
-        s.menu = None;
-    })
-    .child(icon(&ic::CHEVRON_DOWN, 12.0).color(t.c(t.subtext)));
+    let repo_button = tool_button_bold(k, t, &ic::FOLDER, name, true, |s| s.show_recent())
+        .child(icon(&ic::CHEVRON_DOWN, 12.0).color(t.c(t.subtext)));
 
     let mut cols = vec![repo_button];
     if let Some(branch) = branch {
@@ -1593,28 +1628,40 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
 // Sidebar
 // ---------------------------------------------------------------------------
 
+/// A section heading in the sidebar, drawn like the labels in the history: local branches
+/// as a filled blue label with dark text, remotes framed in green, stashes framed in yellow
+/// like the WIP.
+#[allow(clippy::too_many_arguments)]
 fn section_title(
     k: &Kit,
     t: Theme,
     icon_ref: &'static rune::Icon,
     value: impl Into<String>,
     count: usize,
+    color: Color,
+    filled: bool,
 ) -> El {
-    row()
-        .px(12.0)
-        .pt(12.0)
-        .pb(4.0)
+    let ink = if filled { t.c(t.bg) } else { color };
+    let mut label = row()
+        .h(26.0)
+        .px(8.0)
         .gap(8.0)
         .items_center()
-        .child(icon(icon_ref, 12.0).color(t.c(t.subtext)))
+        .child(icon(icon_ref, 12.0).color(ink))
         .child(
-            text(value)
-                .font(xs(k))
-                .color(t.c(t.subtext))
+            text(value.into().to_uppercase())
+                .font(bold(tiny(k)))
+                .color(ink)
                 .grow(1.0)
                 .truncate(),
         )
-        .child(text(count.to_string()).font(xs(k)).color(t.c(t.subtext)))
+        .child(text(count.to_string()).font(bold(tiny(k))).color(ink));
+    label = if filled {
+        label.fill(color)
+    } else {
+        label.border(1.0, color).fill(color.alpha(0.08))
+    };
+    col().w_full().px(8.0).pt(14.0).pb(6.0).child(label)
 }
 
 fn branch_sidebar(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) -> El {
@@ -1627,6 +1674,8 @@ fn branch_sidebar(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) -> El {
             &ic::BRANCH,
             "Local",
             snapshot.local.len(),
+            t.c(t.accent),
+            true,
         ));
         for b in &snapshot.local {
             list = list.child(branch_item(s, k, t, b, false, layers));
@@ -1638,6 +1687,8 @@ fn branch_sidebar(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) -> El {
                 &ic::STASH,
                 "Stashes",
                 snapshot.stashes.len(),
+                t.c(t.yellow),
+                false,
             ));
             for stash in &snapshot.stashes {
                 list = list.child(stash_item(s, k, t, stash, layers));
@@ -1657,7 +1708,15 @@ fn branch_sidebar(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) -> El {
                     .iter()
                     .filter(|o| remote_of(&o.name) == remote)
                     .count();
-                list = list.child(section_title(k, t, &ic::CLOUD, remote.clone(), count));
+                list = list.child(section_title(
+                    k,
+                    t,
+                    &ic::CLOUD,
+                    remote.clone(),
+                    count,
+                    t.c(t.green),
+                    false,
+                ));
                 current = Some(remote);
             }
             list = list.child(branch_item(s, k, t, b, true, layers));
@@ -1683,54 +1742,129 @@ fn branch_sidebar(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) -> El {
         .child(vseparator(t))
 }
 
+/// A small button in a sidebar row, in its action's colour: muted at rest, full while the
+/// pointer is on it. With `show_label` its label stands next to the icon; otherwise it shows
+/// as a tooltip after a short hover.
 #[allow(clippy::too_many_arguments)]
-fn menu_trigger(
+fn row_action(
+    s: &GitBro,
     k: &Kit,
     t: Theme,
-    target: MenuTarget,
     key: String,
-    menu_open: bool,
-    menu_key: String,
-    items: Vec<MenuItem>,
-    rule_before_last: bool,
+    icon_ref: &'static rune::Icon,
+    tint: Color,
+    label: impl Into<String>,
+    show_label: bool,
+    enabled: bool,
+    on_press: impl Fn(&mut GitBro) + 'static,
     layers: &mut Vec<El>,
 ) -> El {
-    let ink = if menu_open {
-        t.c(t.text)
-    } else {
-        Color::TRANSPARENT
-    };
-    let mut glyph = icon(&ic::MORE, 14.0).color(ink);
-    if !menu_open {
-        glyph = glyph.group_color(t.c(t.text));
+    let label = label.into();
+    let hovered = key.clone();
+    let rest = tint.mix(t.c(t.subtext), 0.4);
+    // The button has a hover fill, which makes it the group its icon and text follow.
+    let mut button = row()
+        .key(key.clone())
+        .h(22.0)
+        .min_w(24.0)
+        .gap(6.0)
+        .items_center()
+        .justify_center()
+        .role("button")
+        .label(label.clone())
+        .child(icon(icon_ref, 13.0).color(rest).group_color(tint));
+    if show_label {
+        button = button.min_w(0.0).px(6.0).child(
+            text(label.clone())
+                .font(xs(k))
+                .color(rest)
+                .group_color(tint)
+                .truncate(),
+        );
     }
-    let more = el()
-        .key(format!("{key}-more"))
-        .size(ROW_BUTTON, ROW_BUTTON)
-        .center()
-        .cursor(Cursor::Pointer)
-        .hover(t.c(t.selected))
-        .child(glyph)
-        .on_press(move |s: &mut GitBro| {
-            s.menu = Some(target.clone());
-            s.recent_open = false;
+    let mut button = button
+        .hover_delays(Duration::from_millis(400), Duration::ZERO)
+        .on_hover_change(move |s: &mut GitBro, inside, _tx: &mut Tx| {
+            if inside {
+                s.tip = Some(hovered.clone());
+            } else if s.tip.as_deref() == Some(hovered.as_str()) {
+                s.tip = None;
+            }
         });
-
-    let mut menu = Menu::new(menu_key)
-        .trigger(more)
-        .open(menu_open)
-        .placement(Placement::BottomEnd)
-        .gutter(2.0)
-        .min_width(BRANCH_MENU_W)
-        .on_close(|s: &mut GitBro| s.menu = None);
-    let count = items.len();
-    for (i, item) in items.into_iter().enumerate() {
-        if rule_before_last && i + 1 == count {
-            menu = menu.separator();
-        }
-        menu = menu.item(item);
+    if enabled {
+        button = button
+            .cursor(Cursor::Pointer)
+            .hover(t.c(t.selected))
+            .on_press(on_press);
+    } else {
+        button = button.opacity(0.4);
     }
-    menu.build(k, layers)
+    if show_label {
+        return button;
+    }
+    let open = s.tip.as_deref() == Some(key.as_str());
+    Tooltip::new(format!("{key}-tip"))
+        .trigger(button)
+        .text(k, label)
+        .open(open)
+        .build(k, layers)
+}
+
+/// A sidebar entry: `title` on top, the row's buttons below it if it has any, the accent bar
+/// on the left for the checked-out branch, and a hairline below that sets entries apart.
+fn sidebar_entry(
+    t: Theme,
+    key: String,
+    title: El,
+    actions: Option<El>,
+    selected: bool,
+    current: bool,
+) -> El {
+    // The checked-out branch is tinted in the accent, the selected one lifted like a selected
+    // commit; both at once mix the two.
+    let accent = t.c(t.accent);
+    let fill = match (current, selected) {
+        (true, true) => t.c(t.selected).mix(accent, 0.25),
+        (true, false) => t.c(t.surface).mix(accent, 0.14),
+        (false, true) => t.c(t.selected),
+        (false, false) => Color::TRANSPARENT,
+    };
+    let entry = row()
+        .w_full()
+        .items_stretch()
+        .hover_group()
+        .hover(if current {
+            t.c(t.surface).mix(accent, 0.22)
+        } else {
+            t.c(t.border)
+        })
+        .fill(fill)
+        .child(
+            el().w(3.0)
+                .fill(if current { accent } else { Color::TRANSPARENT }),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .pt(4.0)
+                .pb(4.0)
+                .child(title)
+                .children(actions.map(|actions| {
+                    actions
+                        .h(22.0)
+                        .w_full()
+                        .pl(4.0)
+                        .pr(6.0)
+                        .gap(2.0)
+                        .items_center()
+                })),
+        );
+    col()
+        .key(key)
+        .w_full()
+        .child(entry)
+        .child(el().h(1.0).ml(12.0).fill(t.c(t.border)))
 }
 
 fn branch_item(
@@ -1746,8 +1880,6 @@ fn branch_item(
         remote,
     };
     let selected = s.selected_branch.as_ref() == Some(&target);
-    let menu_target = MenuTarget::Branch(target.clone());
-    let menu_open = s.menu.as_ref() == Some(&menu_target);
     let current = branch.is_head && !remote;
     let key = format!("{}{}", if remote { "r:" } else { "l:" }, branch.name);
     // Remote branches sit under a heading with the remote's name.
@@ -1768,82 +1900,35 @@ fn branch_item(
         badge.push_str(&format!("↓{}", branch.behind));
     }
 
-    let mut items = Vec::new();
-    let busy = s.busy();
-    if !remote && current {
-        items.push(
-            MenuItem::new("New branch…")
-                .icon(&ic::BRANCH)
-                .disabled(busy)
-                .on_select(|s: &mut GitBro| {
-                    s.menu = None;
-                    s.ask_new_branch();
-                }),
-        );
-    } else {
-        let checkout = target.clone();
-        items.push(
-            MenuItem::new("Check out")
-                .icon(&ic::CHECKOUT)
-                .disabled(busy)
-                .on_select(move |s: &mut GitBro| {
-                    s.menu = None;
-                    let (name, remote) = (checkout.name.clone(), checkout.remote);
-                    s.run("Checkout…", OpKind::Plain, move |p| {
-                        git::checkout(p, &name, remote)
-                    });
-                }),
-        );
-        if let Some(head) = s.head_name().map(str::to_owned) {
-            let source = target.name.clone();
-            items.push(
-                MenuItem::new(format!("Merge into {head}"))
-                    .icon(&ic::MERGE)
-                    .disabled(busy)
-                    .on_select(move |s: &mut GitBro| {
-                        s.menu = None;
-                        let source = source.clone();
-                        s.run("Merge…", OpKind::Plain, move |p| git::merge(p, &source));
-                    }),
-            );
-        }
-        // Remote branches belong to the remote; only local ones can be deleted from here.
-        if !remote {
-            let doomed = target.name.clone();
-            items.push(
-                MenuItem::new("Delete…")
-                    .icon(&ic::TRASH)
-                    .danger(true)
-                    .disabled(busy)
-                    .on_select(move |s: &mut GitBro| {
-                        s.menu = None;
-                        s.ask_delete_branch(doomed.clone());
-                    }),
-            );
-        }
-    }
+    let enabled = !s.busy();
+    let doomed = target.name.clone();
+    let delete = |layers: &mut Vec<El>| {
+        row_action(
+            s,
+            k,
+            t,
+            format!("{key}-delete"),
+            &ic::TRASH,
+            t.c(t.red),
+            if remote {
+                "Delete on the remote…"
+            } else {
+                "Delete…"
+            },
+            false,
+            enabled,
+            move |s| s.ask_delete_branch(doomed.clone(), remote),
+            layers,
+        )
+    };
 
-    let clicked = branch.clone();
-    let double = branch.clone();
-    let main = row()
-        .h(ROW_BUTTON)
-        .grow(1.0)
-        .min_w(0.0)
+    let mut title = row()
+        .h(22.0)
+        .w_full()
         .gap(8.0)
         .items_center()
         .pl(10.0)
-        .cursor(Cursor::Pointer)
-        .on_press_tx(move |s: &mut GitBro, tx: &mut Tx| {
-            s.select_branch(&clicked, remote, tx);
-        })
-        .on_double_press(move |s: &mut GitBro| {
-            if !double.is_head && !s.busy() {
-                let (name, remote) = (double.name.clone(), remote);
-                s.run("Checkout…", OpKind::Plain, move |p| {
-                    git::checkout(p, &name, remote)
-                });
-            }
-        })
+        .pr(6.0)
         .child(
             text(display)
                 .font(if current {
@@ -1851,49 +1936,80 @@ fn branch_item(
                 } else {
                     k.ty.ui_compact
                 })
-                .color(t.c(t.text))
+                .color(if current { t.c(t.accent) } else { t.c(t.text) })
                 .grow(1.0)
                 .truncate(),
         )
         .child(text(badge).font(tiny(k)).color(t.c(t.yellow)));
 
-    let menu_key = format!("branch-menu-{key}");
-    let trigger = menu_trigger(
-        k,
-        t,
-        menu_target,
-        key.clone(),
-        menu_open,
-        menu_key,
-        items,
-        !remote && !current,
-        layers,
-    );
+    // Checking out is a double press on the entry. Remote branches can only be deleted, so
+    // they keep to one line; local ones get a second line for New branch or Merge.
+    let actions = if remote {
+        title = title.child(delete(layers));
+        None
+    } else if current {
+        Some(row().child(row_action(
+            s,
+            k,
+            t,
+            format!("{key}-new"),
+            &ic::BRANCH,
+            t.c(t.accent),
+            "New branch…",
+            true,
+            enabled,
+            |s| s.ask_new_branch(),
+            layers,
+        )))
+    } else {
+        let mut actions = row();
+        if let Some(head) = s.head_name() {
+            let source = target.name.clone();
+            actions = actions.child(row_action(
+                s,
+                k,
+                t,
+                format!("{key}-merge"),
+                &ic::MERGE,
+                t.c(t.green),
+                format!("Merge into {head}"),
+                true,
+                enabled,
+                move |s| {
+                    let source = source.clone();
+                    s.run("Merge…", OpKind::Plain, move |p| git::merge(p, &source));
+                },
+                layers,
+            ));
+        }
+        Some(actions.child(el().grow(1.0)).child(delete(layers)))
+    };
 
-    let mut outer = row()
-        .h(ROW_BUTTON)
-        .w_full()
-        .items_center()
-        .hover_group()
-        .hover(t.c(t.border))
-        .fill(if selected {
-            t.c(t.selected)
-        } else {
-            Color::TRANSPARENT
-        })
-        .child(el().w(2.0).h_full().fill(if current {
-            t.c(t.accent)
-        } else {
-            Color::TRANSPARENT
-        }))
-        .child(main)
-        .child(trigger);
-    outer = outer.key(format!("branch-{key}"));
-    outer
+    let clicked = branch.clone();
+    let double = branch.clone();
+    sidebar_entry(
+        t,
+        format!("branch-{key}"),
+        title,
+        actions,
+        selected,
+        current,
+    )
+    .cursor(Cursor::Pointer)
+    .on_press_tx(move |s: &mut GitBro, tx: &mut Tx| {
+        s.select_branch(&clicked, remote, tx);
+    })
+    .on_double_press(move |s: &mut GitBro| {
+        if !double.is_head && !s.busy() {
+            let (name, remote) = (double.name.clone(), remote);
+            s.run("Checkout…", OpKind::Plain, move |p| {
+                git::checkout(p, &name, remote)
+            });
+        }
+    })
 }
 
 fn stash_item(s: &GitBro, k: &Kit, t: Theme, stash: &StashInfo, layers: &mut Vec<El>) -> El {
-    let target = MenuTarget::Stash(stash.index);
     let key = format!("s:{}", stash.index);
     // Git writes "WIP on main: abc1234 subject" or "On main: your name".
     let display = stash
@@ -1902,63 +2018,68 @@ fn stash_item(s: &GitBro, k: &Kit, t: Theme, stash: &StashInfo, layers: &mut Vec
         .or_else(|| stash.message.strip_prefix("On "))
         .unwrap_or(&stash.message)
         .to_owned();
-    let menu_open = s.menu.as_ref() == Some(&target);
-    let busy = s.busy();
-
+    let enabled = !s.busy();
     let index = stash.index;
-    let message_for_drop = stash.message.clone();
-    let items = vec![
-        MenuItem::new("Pop")
-            .icon(&ic::UNSTASH)
-            .disabled(busy)
-            .on_select(move |s: &mut GitBro| {
-                s.menu = None;
+    let message = stash.message.clone();
+
+    let actions = row()
+        .child(row_action(
+            s,
+            k,
+            t,
+            format!("{key}-pop"),
+            &ic::UNSTASH,
+            t.c(t.yellow),
+            "Pop",
+            true,
+            enabled,
+            move |s| {
                 s.run("Popping stash…", OpKind::Plain, move |p| {
                     git::stash_pop(p, index)
                 });
-            }),
-        MenuItem::new("Delete…")
-            .icon(&ic::TRASH)
-            .danger(true)
-            .disabled(busy)
-            .on_select(move |s: &mut GitBro| {
-                s.menu = None;
+            },
+            layers,
+        ))
+        .child(el().grow(1.0))
+        .child(row_action(
+            s,
+            k,
+            t,
+            format!("{key}-delete"),
+            &ic::TRASH,
+            t.c(t.red),
+            "Delete…",
+            false,
+            enabled,
+            move |s| {
                 s.open_dialog(DialogKind::DropStash {
                     index,
-                    message: message_for_drop.clone(),
+                    message: message.clone(),
                 });
-            }),
-    ];
-    let menu_key = format!("stash-menu-{}", stash.index);
-    let trigger = menu_trigger(
-        k,
-        t,
-        target,
-        key.clone(),
-        menu_open,
-        menu_key,
-        items,
-        true,
-        layers,
-    );
-
-    row()
-        .key(format!("stash-row-{key}"))
-        .h(ROW_BUTTON)
+            },
+            layers,
+        ));
+    let title = row()
+        .h(20.0)
         .w_full()
+        .pl(10.0)
+        .pr(10.0)
         .items_center()
-        .hover_group()
-        .hover(t.c(t.border))
-        .child(el().w(2.0).h_full().fill(Color::TRANSPARENT))
         .child(
             text(display)
                 .font(k.ty.ui_compact)
                 .color(t.c(t.text))
-                .pl(10.0)
                 .grow(1.0)
                 .truncate(),
-        )
-        .child(trigger)
+        );
+    sidebar_entry(
+        t,
+        format!("stash-row-{key}"),
+        title,
+        Some(actions),
+        false,
+        false,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -3154,70 +3275,193 @@ fn recent_rows(s: &GitBro, k: &Kit, t: Theme, prefix: &str) -> Vec<El> {
                         .center()
                         .cursor(Cursor::Pointer)
                         .hover(t.c(t.border))
+                        .role("button")
+                        .label("Remove from list")
                         .on_press(move |s: &mut GitBro| s.forget_recent(&remove))
-                        .child(icon(&ic::X, 12.0).color(t.c(t.subtext))),
+                        .child(icon(&ic::TRASH, 12.0).color(t.c(t.subtext))),
                 )
         })
         .collect()
 }
 
-fn recent_menu(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
+/// `dir` with the home folder written as `~`, which keeps the paths in the picker short.
+fn short_dir(dir: &Path) -> String {
+    let home = std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" });
+    if let Some(rest) = home.and_then(|h| dir.strip_prefix(h).ok()) {
+        let rest = rest.to_string_lossy();
+        if rest.is_empty() {
+            return "~".into();
+        }
+        return format!("~{}{rest}", std::path::MAIN_SEPARATOR);
+    }
+    dir.to_string_lossy().into_owned()
+}
+
+/// One repository in the picker: its name, where it is, and a button that forgets it.
+fn picker_row(s: &GitBro, k: &Kit, t: Theme, ix: usize, path: &Path, tips: &mut Vec<El>) -> El {
+    let current = s.snapshot.as_ref().is_some_and(|snap| snap.path == path);
+    let name = path.file_name().map_or_else(
+        || path.to_string_lossy().into_owned(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let dir = path.parent().map(short_dir).unwrap_or_default();
+    let target = path.to_path_buf();
+    let remove = path.to_path_buf();
+
+    let mut title = row()
+        .gap(8.0)
+        .items_center()
+        .child(text(name).font(bold(k.ty.ui)).color(t.c(t.text)).truncate());
+    if current {
+        title = title.child(text("OPEN").font(tiny(k)).color(t.c(t.accent)));
+    }
+    let mut entry = row()
+        .key(format!("picker-recent-{ix}"))
+        .h(52.0)
+        .w_full()
+        .pl(16.0)
+        .pr(8.0)
+        .gap(12.0)
+        .items_center()
+        .cursor(Cursor::Pointer)
+        .hover(t.c(t.selected))
+        .on_press(move |s: &mut GitBro| s.open_path(target.clone()))
+        .child(icon(&ic::FOLDER, 16.0).color(if current {
+            t.c(t.accent)
+        } else {
+            t.c(t.subtext)
+        }))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(title)
+                .child(text(dir).font(tiny(k)).color(t.c(t.subtext)).truncate()),
+        )
+        .child(row_action(
+            s,
+            k,
+            t,
+            format!("picker-recent-x-{ix}"),
+            &ic::TRASH,
+            t.c(t.red),
+            "Remove from list",
+            false,
+            true,
+            move |s| s.forget_recent(&remove),
+            tips,
+        ));
+    if ix == s.recent_sel {
+        entry = entry.fill(t.c(t.selected));
+    }
+    entry
+}
+
+/// The repository picker: a modal card with the recent repositories, opened from the
+/// repository button in the toolbar or with Ctrl+R.
+fn recent_picker(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
+    // Tooltips go on top of the picker's layer, so they are collected and pushed after it.
+    let mut tips = Vec::new();
+    let header = row()
+        .w_full()
+        .pl(16.0)
+        .pr(8.0)
+        .h(48.0)
+        .items_center()
+        .child(
+            text("Repositories")
+                .font(bold(k.ty.ui))
+                .color(t.c(t.text))
+                .grow(1.0),
+        )
+        .child(
+            el().size(28.0, 28.0)
+                .center()
+                .role("button")
+                .label("Close")
+                .cursor(Cursor::Pointer)
+                .hover(t.c(t.border))
+                .on_press(|s: &mut GitBro| s.close_picker())
+                .child(icon(&ic::X, 14.0).color(t.c(t.subtext))),
+        );
+
+    let list = if s.recent.is_empty() {
+        col().w_full().px(16.0).py(20.0).child(
+            text("No recent repositories yet. Repositories you open show up here.")
+                .font(k.ty.ui)
+                .color(t.c(t.subtext))
+                .wrap(),
+        )
+    } else {
+        col()
+            .key("recent-scroll")
+            .w_full()
+            .min_h(0.0)
+            .shrink()
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .children(
+                s.recent
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, path)| picker_row(s, k, t, ix, path, &mut tips)),
+            )
+    };
+
+    let footer = row()
+        .w_full()
+        .px(16.0)
+        .py(12.0)
+        .gap(8.0)
+        .items_center()
+        .child(tool_button(k, t, &ic::BRANCH, "About GitBro", true, |s| {
+            s.close_picker();
+            s.about_open = true;
+        }))
+        .child(el().grow(1.0))
+        .child(
+            primary_button(k, t, &ic::PLUS, "Open folder…", true, t.c(t.accent)).on_press_tx(
+                |s: &mut GitBro, tx: &mut Tx| {
+                    s.close_picker();
+                    s.open_repo(tx);
+                },
+            ),
+        );
+
+    let card = col()
+        .key("recent-card")
+        .w_full()
+        .max_w(560.0)
+        .min_h(0.0)
+        .shrink()
+        .fill(t.c(t.surface))
+        .border(1.0, t.c(t.selected))
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
+        // Presses on the card itself must not reach the backdrop behind it.
+        .on_press(|_: &mut GitBro| {})
+        .child(header)
+        .child(separator(t))
+        .child(list)
+        .child(separator(t))
+        .child(footer);
+
+    // A column, so the card shrinks to the window's height and the list scrolls inside it.
     layers.push(
-        el().key("recent-scrim")
+        col()
+            .key("recent-layer")
             .absolute(0.0, 0.0)
             .w_full()
             .h_full()
-            .on_press(|s: &mut GitBro| s.close_menus()),
+            .padding(16.0)
+            .center()
+            .fill(Color::BLACK.alpha(0.53))
+            .on_press(|s: &mut GitBro| s.close_picker())
+            .modal(false, |s: &mut GitBro| s.close_picker())
+            .child(card),
     );
-    let mut panel = col()
-        .key("recent-menu")
-        .pin(Some(8.0), Some(40.0), Some(8.0), None)
-        .max_w(460.0)
-        .fill(t.c(t.surface))
-        .border(1.0, t.c(t.selected))
-        .shadow(6.0, 16.0, Color::BLACK.alpha(0.35))
-        .on_press(|_: &mut GitBro| {})
-        .children(recent_rows(s, k, t, "menu"))
-        .child(separator(t));
-    panel = panel.child(
-        row()
-            .h(30.0)
-            .px(12.0)
-            .gap(8.0)
-            .items_center()
-            .cursor(Cursor::Pointer)
-            .hover(t.c(t.selected))
-            .on_press_tx(|s: &mut GitBro, tx: &mut Tx| {
-                s.recent_open = false;
-                s.open_repo(tx);
-            })
-            .child(icon(&ic::PLUS, 14.0).color(t.c(t.text)))
-            .child(
-                text("Open another repository…")
-                    .font(k.ty.ui_compact)
-                    .color(t.c(t.text)),
-            ),
-    );
-    panel = panel.child(
-        row()
-            .h(30.0)
-            .px(12.0)
-            .gap(8.0)
-            .items_center()
-            .cursor(Cursor::Pointer)
-            .hover(t.c(t.selected))
-            .on_press(|s: &mut GitBro| {
-                s.close_menus();
-                s.about_open = true;
-            })
-            .child(icon(&ic::BRANCH, 14.0).color(t.c(t.text)))
-            .child(
-                text("About GitBro")
-                    .font(k.ty.ui_compact)
-                    .color(t.c(t.text)),
-            ),
-    );
-    layers.push(panel.modal(true, |s: &mut GitBro| s.close_menus()));
+    layers.append(&mut tips);
 }
 
 // ---------------------------------------------------------------------------
@@ -3256,13 +3500,29 @@ fn dialog_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
             &ic::TRASH,
             true,
         ),
-        DialogKind::DeleteBranch { name, unique } => (
-            format!("Delete branch “{name}”?"),
-            match unique {
-                0 => "Everything in this branch is also reachable elsewhere (another branch, remote or tag). Nothing is lost.".to_owned(),
-                1 => "One commit exists only in this branch and is lost when it is deleted.".to_owned(),
-                n => format!("{n} commits exist only in this branch and are lost when it is deleted."),
+        DialogKind::DeleteBranch {
+            name,
+            unique,
+            remote,
+        } => (
+            if *remote {
+                format!("Delete “{name}” on the remote?")
+            } else {
+                format!("Delete branch “{name}”?")
             },
+            format!(
+                "{}{}",
+                if *remote {
+                    "The branch is deleted on the remote, for everyone who works with it. Local branches stay. "
+                } else {
+                    ""
+                },
+                match unique {
+                    0 => "Everything in this branch is also reachable elsewhere (another branch, remote or tag). Nothing is lost.".to_owned(),
+                    1 => "One commit exists only in this branch and is lost when it is deleted.".to_owned(),
+                    n => format!("{n} commits exist only in this branch and are lost when it is deleted."),
+                },
+            ),
             "Delete",
             &ic::TRASH,
             true,

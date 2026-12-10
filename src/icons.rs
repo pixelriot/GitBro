@@ -78,19 +78,9 @@ line_icon!(
     r#"<rect x="9" y="9" width="12" height="12" stroke="currentColor" stroke-width="2"/><path d="M5 15H3V3h12v2" stroke="currentColor" stroke-width="2"/>"#
 );
 line_icon!(
-    MORE,
-    "gitbro-more",
-    r#"<rect x="3" y="10.5" width="3.5" height="3.5" fill="currentColor" stroke="none"/><rect x="10.25" y="10.5" width="3.5" height="3.5" fill="currentColor" stroke="none"/><rect x="17.5" y="10.5" width="3.5" height="3.5" fill="currentColor" stroke="none"/>"#
-);
-line_icon!(
     WARNING,
     "gitbro-warning",
     r#"<path d="M12 3L2 21h20z" stroke="currentColor" stroke-width="2"/><path d="M12 10v5" stroke="currentColor" stroke-width="2"/><path d="M12 18v.01" stroke="currentColor" stroke-width="2"/>"#
-);
-line_icon!(
-    CHECKOUT,
-    "gitbro-checkout",
-    r#"<path d="M10 4H4v16h6" stroke="currentColor" stroke-width="2"/><path d="M9 12h12" stroke="currentColor" stroke-width="2"/><path d="M16 7l5 5-5 5" stroke="currentColor" stroke-width="2"/>"#
 );
 line_icon!(
     COMMIT,
