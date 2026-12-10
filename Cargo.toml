@@ -1,6 +1,6 @@
 [package]
 name = "gitbro"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "A slim Git client built with and for Omarchy: see the graph, commit and push in one step"
 license = "0BSD"
