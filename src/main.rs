@@ -2,6 +2,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod askpass;
+mod effects;
 mod fx;
 mod git;
 mod graph;
@@ -10,15 +11,16 @@ mod theme;
 
 use anyhow::{Context as _, Result};
 use askpass::Prompt;
+use effects::{Frosted, ShotKind};
 use git::{BranchInfo, CommitDetail, DiffLine, FileDiff, LineKind, RefKind, Snapshot, StashInfo};
 use git2::Oid;
 use graph::{Graph, GraphRow};
 use icons as ic;
 use rune::{
-    Align, AppSpec, Color, Cursor, Cx, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Shape, TextEdit,
-    TextStyle, Transition, Tx, Waker, canvas, col, el, icon, row, text,
+    Align, AnimExt, AppSpec, Color, Cursor, Cx, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Shape,
+    TextEdit, TextStyle, Transition, Tx, Waker, canvas, col, el, icon, row, text,
 };
-use rune_kit::{Kit, TextArea, TextInput, Tooltip};
+use rune_kit::{Kit, RollingText, TextArea, TextInput, Tooltip};
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -75,6 +77,14 @@ enum DialogKind {
         index: usize,
         message: String,
     },
+    /// Merges `source` into the checked-out branch `into`. `incoming` commits come along;
+    /// `fast_forward` moves `into` up without a merge commit.
+    Merge {
+        source: String,
+        into: String,
+        incoming: usize,
+        fast_forward: bool,
+    },
 }
 
 /// A modal question; `input` is the text field of dialogs that ask for a name.
@@ -111,8 +121,10 @@ enum OpKind {
     Commit {
         amend: bool,
     },
-    /// Toolbar Push. The push that follows a commit stays `Plain`, so it does not burst twice.
+    /// Toolbar Push. The push after a commit stays `Plain`, so the HEAD glow does not fire twice.
     Push,
+    /// Toolbar Pull, so its button gets the feedback.
+    Pull,
 }
 
 /// Results of work done on background threads.
@@ -188,16 +200,8 @@ pub(crate) struct GitBro {
     diff_epoch: u64,
     /// Bumped whenever commit row keys can change.
     history_version: u64,
-    /// Pixel burst after a commit lands. `t0` is NaN until the next poll stamps it.
-    burst: Option<Burst>,
-    burst_seed: u32,
-    /// Clock from the latest poll, so the burst can place its pixels.
-    now: f64,
-}
-
-pub(crate) struct Burst {
-    t0: f64,
-    seed: u32,
+    /// Button feedback, the HEAD glow, toasts and fresh commits.
+    pub(crate) effects: effects::Effects,
 }
 
 fn init() -> GitBro {
@@ -239,9 +243,7 @@ fn init() -> GitBro {
         detail_epoch: 0,
         diff_epoch: 0,
         history_version: 0,
-        burst: None,
-        burst_seed: 1,
-        now: 0.0,
+        effects: effects::Effects::default(),
     }
 }
 
@@ -273,13 +275,13 @@ impl GitBro {
         self.theme
     }
 
-    /// Starts the pixel burst on the next poll. A burst already in flight restarts.
-    fn arm_burst(&mut self) {
-        self.burst = Some(Burst {
-            t0: f64::NAN,
-            seed: self.burst_seed,
-        });
-        self.burst_seed = self.burst_seed.wrapping_add(1);
+    pub(crate) fn busy_for_fx(&self) -> bool {
+        self.busy()
+    }
+
+    /// The HEAD node glows and sprays sparks. One in flight starts over.
+    fn celebrate(&mut self) {
+        self.effects.shoot(effects::MARK_HEAD, ShotKind::HeadGlow);
     }
 
     fn busy(&self) -> bool {
@@ -346,6 +348,10 @@ impl GitBro {
             .snapshot
             .as_ref()
             .is_none_or(|current| current.path != snapshot.path);
+        match &self.snapshot {
+            Some(prev) if !switching => self.effects.note_fresh(&prev.commits, &snapshot.commits),
+            _ => self.effects.forget_fresh(),
+        }
         if switching {
             self.note_recent(&snapshot.path);
             self.history_epoch += 1;
@@ -407,6 +413,14 @@ impl GitBro {
             return;
         }
         self.set_status(Status::Busy(label.to_owned()));
+        self.effects.busy_mark = match kind {
+            OpKind::Push => Some(effects::MARK_PUSH),
+            OpKind::Pull => Some(effects::MARK_PULL),
+            OpKind::Commit { .. } => Some(effects::MARK_COMMIT),
+            // The push after a commit shimmers on the Push button.
+            OpKind::Plain if label == "Pushing…" => Some(effects::MARK_PUSH),
+            OpKind::Plain => None,
+        };
         self.login_cancelled = false;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -548,6 +562,9 @@ impl GitBro {
                     git::stash_drop(p, index)
                 });
             }
+            DialogKind::Merge { source, .. } => {
+                self.run("Merge…", OpKind::Plain, move |p| git::merge(p, &source));
+            }
         }
     }
 
@@ -578,6 +595,23 @@ impl GitBro {
                 name,
                 unique,
                 remote,
+            }),
+            Err(err) => self.fail(format!("{err:#}")),
+        }
+    }
+
+    /// "Merge into …" in the sidebar asks first, so a stray click merges nothing.
+    fn ask_merge(&mut self, source: String) {
+        let Some(path) = self.path() else { return };
+        let Some(into) = self.head_name().map(str::to_owned) else {
+            return;
+        };
+        match git::merge_preview(&path, &source) {
+            Ok((incoming, fast_forward)) => self.open_dialog(DialogKind::Merge {
+                source,
+                into,
+                incoming,
+                fast_forward,
             }),
             Err(err) => self.fail(format!("{err:#}")),
         }
@@ -1131,21 +1165,11 @@ fn poll(s: &mut GitBro, time: f64, tx: &mut Tx) -> bool {
         s.end_amend();
         changed = true;
     }
-    if s.burst.is_some() {
-        let t0 = {
-            let burst = s.burst.as_mut().unwrap();
-            if !burst.t0.is_finite() {
-                burst.t0 = time;
-            }
-            burst.t0
-        };
-        s.now = time;
-        if time < t0 + fx::BURST_LIFE {
-            tx.wake_after(Duration::from_millis(16));
-        } else {
-            s.burst = None;
-        }
-        changed = true;
+    let (fx_changed, fresh_shown) = s.effects.tick(time, tx);
+    changed |= fx_changed;
+    if fresh_shown {
+        // The new rows were drawn hidden once; now they animate in.
+        s.history_version += 1;
     }
     changed
 }
@@ -1216,6 +1240,7 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
             result,
             loaded,
         } => {
+            let fx_mark = s.effects.busy_mark;
             let cancelled = std::mem::take(&mut s.login_cancelled);
             s.login_password = None;
             if let Ok(snapshot) = loaded {
@@ -1238,7 +1263,7 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 s.commit.clear();
                 s.amend = false;
                 s.amend_prefill = None;
-                s.arm_burst();
+                s.celebrate();
                 // The working-tree view closes in this same update. Don't slide the history back in.
                 tx.instant();
                 // A rewritten commit that is already on the remote can only be replaced there.
@@ -1247,8 +1272,9 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 });
             }
             if ok && matches!(kind, OpKind::Push) {
-                s.arm_burst();
+                s.celebrate();
             }
+            op_feedback(s, fx_mark, ok);
             true
         }
         Msg::Init { created, loaded } => {
@@ -1266,6 +1292,27 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
             true
         }
     }
+}
+
+/// Feedback for a finished operation on the button that started it, and a toast.
+fn op_feedback(s: &mut GitBro, mark: Option<u32>, ok: bool) {
+    match (mark, ok) {
+        (Some(m @ (effects::MARK_PUSH | effects::MARK_PULL)), true) => {
+            s.effects.shoot(m, ShotKind::Ripple);
+            s.effects.shoot(m, ShotKind::Sparkles);
+        }
+        (Some(m), false) => s.effects.shoot(m, ShotKind::Error),
+        _ => {}
+    }
+    let (message, _) = status_text(s);
+    let mut lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
+    let title = lines
+        .next()
+        .unwrap_or(if ok { "Done" } else { "Failed" })
+        .to_owned();
+    let rest: String = lines.take(3).collect::<Vec<_>>().join("\n");
+    s.effects
+        .toast(title, (!rest.is_empty()).then_some(rest), ok);
 }
 
 // ---------------------------------------------------------------------------
@@ -1315,8 +1362,8 @@ fn view(s: &GitBro, cx: &mut Cx<GitBro>) -> El {
     if s.login.is_some() {
         login_view(s, k, t, &mut layers);
     }
-    if let Some(burst) = commit_burst(s, cx, t) {
-        layers.push(burst);
+    if let Some(toasts) = effects::toasts(s, k, t) {
+        layers.push(toasts);
     }
     rune_kit::root(base, layers)
 }
@@ -1376,7 +1423,7 @@ fn centered(k: &Kit, t: Theme, value: &'static str) -> El {
 
 fn activate(mut e: El, enabled: bool, hover: Color) -> El {
     if enabled {
-        e = e.hover(hover).press(hover);
+        e = e.hover(hover).press(hover).press_scale(0.96);
     } else {
         e = e.opacity(0.4);
     }
@@ -1520,15 +1567,20 @@ fn primary_button(
         .child(icon(icon_ref, 14.0).color(t.c(t.bg)))
         .child(text(value).font(bold(k.ty.ui)).color(t.c(t.bg)));
     if enabled {
-        e = e.hover(color.mix(Color::WHITE, 0.08));
+        e = e.hover(color.mix(Color::WHITE, 0.08)).press_scale(0.96);
     } else {
         e = e.opacity(0.4);
     }
     e
 }
 
-fn count_badge(k: &Kit, value: String, color: Color) -> El {
-    text(value).font(tiny(k)).color(color)
+/// A count badge whose digits roll when it changes.
+fn count_badge(k: &Kit, key: &str, arrow: &str, n: usize, color: Color) -> El {
+    RollingText::new(key, format!("{arrow}{n}"))
+        .font(tiny(k))
+        .color(color)
+        .value(n as f64)
+        .build(k)
 }
 
 // ---------------------------------------------------------------------------
@@ -1594,17 +1646,19 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
     }
 
     let mut pull = tool_button(k, t, &ic::PULL, "Pull", has_repo && !busy, |s| {
-        s.run("Pull…", OpKind::Plain, git::sync)
+        s.run("Pull…", OpKind::Pull, git::sync)
     });
     if behind > 0 {
-        pull = pull.child(count_badge(k, format!("↓{behind}"), t.c(t.accent)));
+        pull = pull.child(count_badge(k, "behind-count", "↓", behind, t.c(t.accent)));
     }
     let mut push = tool_button(k, t, &ic::PUSH, "Push", has_repo && !busy, |s| {
         s.run("Push…", OpKind::Push, move |p| git::push(p, false))
     });
     if ahead > 0 {
-        push = push.child(count_badge(k, format!("↑{ahead}"), t.c(t.yellow)));
+        push = push.child(count_badge(k, "ahead-count", "↑", ahead, t.c(t.yellow)));
     }
+    pull = pull.child(effects::slot(effects::MARK_PULL));
+    push = push.child(effects::slot(effects::MARK_PUSH));
     cols.push(pull);
     cols.push(push);
 
@@ -1972,13 +2026,10 @@ fn branch_item(
                 format!("{key}-merge"),
                 &ic::MERGE,
                 t.c(t.green),
-                format!("Merge into {head}"),
+                format!("Merge into {head}…"),
                 true,
                 enabled,
-                move |s| {
-                    let source = source.clone();
-                    s.run("Merge…", OpKind::Plain, move |p| git::merge(p, &source));
-                },
+                move |s| s.ask_merge(source.clone()),
                 layers,
             ));
         }
@@ -2239,7 +2290,7 @@ fn history_row(
 
     let graph = graph_shape(t, &graph_row, wip);
     let oid = commit.oid;
-    let content = row()
+    let mut content = row()
         .h(ROW_H)
         .grow(1.0)
         .min_w(0.0)
@@ -2261,6 +2312,24 @@ fn history_row(
                 .grow(1.0)
                 .truncate(),
         );
+    // New commits slide in, one after the other; the graph stays put. A virtual list doesn't
+    // play entrances, so the text is drawn hidden once and then springs to rest.
+    if let Some(rank) = s.effects.fresh_rank(oid) {
+        let hidden = s.effects.fresh_hidden();
+        let delay = rank.min(12) as f32 * 0.06;
+        let spring = rune::Spring::new(0.45, 0.15);
+        content = row()
+            .key(format!("fresh-{oid}-{}", s.effects.fresh_nonce))
+            .h(ROW_H)
+            .grow(1.0)
+            .min_w(0.0)
+            .items_center()
+            .opacity(if hidden { 0.0 } else { 1.0 })
+            .offset(if hidden { -16.0 } else { 0.0 }, 0.0)
+            .opacity_motion(spring.delay(delay))
+            .offset_motion(spring.delay(delay))
+            .child(content);
+    }
 
     let mut row_el = row()
         .key(format!("commit-row-{oid}"))
@@ -2301,14 +2370,27 @@ fn history_row(
                 .truncate(),
         );
     }
-    row_el.child(
-        text(commit.short.clone())
-            .font(tiny(k).mono())
-            .color(t.c(t.subtext))
-            .w(64.0)
-            .min_w(64.0)
-            .pl(8.0),
-    )
+    // The HEAD effect goes last: unkeyed siblings are matched by position, and a child put in
+    // front of them would remount the whole row.
+    row_el
+        .child(
+            text(commit.short.clone())
+                .font(tiny(k).mono())
+                .color(t.c(t.subtext))
+                .w(64.0)
+                .min_w(64.0)
+                .pl(8.0),
+        )
+        .children((!wip && commit.refs.iter().any(|r| r.is_head)).then(|| {
+            let x = GRAPH_PAD + LANE_W * graph_row.lane as f32 + LANE_W / 2.0;
+            el().key("head-fx")
+                .absolute(x - 10.0, ROW_H / 2.0 - 10.0)
+                .size(20.0, 20.0)
+                .effect(effects::MARK_HEAD)
+                .effect_bleed(48.0)
+                .inert()
+                .transition(Transition::none())
+        }))
 }
 
 fn graph_shape(t: Theme, row: &GraphRow, wip: bool) -> Shape {
@@ -2399,153 +2481,6 @@ fn elbow_into(shape: Shape, from: [f32; 2], to: [f32; 2], color: Color) -> Shape
 fn elbow_out(shape: Shape, from: [f32; 2], to: [f32; 2], color: Color) -> Shape {
     let shape = hbar(shape, from[0], to[0], from[1], color);
     vbar(shape, to[0], from[1], to[1], color)
-}
-
-/// A fountain of chunky pixels over the history (or the diff, if that is what's open).
-fn commit_burst(s: &GitBro, cx: &mut Cx<GitBro>, t: Theme) -> Option<El> {
-    let burst = s.burst.as_ref()?;
-    if !burst.t0.is_finite() {
-        return None;
-    }
-    let age = (s.now - burst.t0) as f32;
-    if age < 0.0 || age > fx::BURST_LIFE as f32 {
-        return None;
-    }
-    let on_history = cx.window_layout("history-pane").is_some();
-    let pane = cx
-        .window_layout("history-pane")
-        .or_else(|| cx.window_layout("diff-pane"))?;
-    let head = s.snapshot.as_ref().and_then(|snap| {
-        snap.commits
-            .iter()
-            .enumerate()
-            .find(|(_, c)| !c.wip && c.refs.iter().any(|r| r.is_head))
-            .map(|(ix, c)| {
-                let lane = s.graph.rows.get(ix).map_or(0, |r| r.lane);
-                (c.oid, lane)
-            })
-    });
-    let mut origin = [pane[0] + GRAPH_PAD + LANE_W * 0.5, pane[1] + ROW_H * 0.5];
-    if on_history
-        && let Some((oid, lane)) = head
-        && let Some(row) = cx.window_layout(&format!("commit-row-{oid}"))
-    {
-        let y = row[1] + ROW_H * 0.5;
-        if y >= pane[1] && y <= pane[1] + pane[3] {
-            origin = [row[0] + GRAPH_PAD + LANE_W * lane as f32 + LANE_W * 0.5, y];
-        }
-    }
-    let local = [origin[0] - pane[0], origin[1] - pane[1]];
-    Some(
-        el().key("commit-burst")
-            .inert()
-            .absolute(pane[0], pane[1])
-            .size(pane[2], pane[3])
-            .clip_rounded(0.0)
-            .transition(Transition::none())
-            .child(
-                canvas(burst_pixels(t, age, burst.seed, local, [pane[2], pane[3]]))
-                    .size(pane[2], pane[3]),
-            ),
-    )
-}
-
-/// Big pixels over the whole pane. A ring leaves the commit, then confetti keeps
-/// falling through the list so the party stays on screen.
-fn burst_pixels(t: Theme, age: f32, seed: u32, origin: [f32; 2], pane: [f32; 2]) -> Shape {
-    let life = fx::BURST_LIFE as f32;
-    let colors = [
-        Color::WHITE,
-        t.c(t.text),
-        t.c(t.accent).mix(Color::WHITE, 0.75),
-        t.lane(5).mix(Color::WHITE, 0.6),
-        t.c(t.accent),
-        t.lane(5),
-        t.c(t.text).mix(Color::WHITE, 0.35),
-        t.lane(0).mix(Color::WHITE, 0.4),
-    ];
-    let mut shape = Shape::new();
-
-    if age < 0.16 {
-        let s = 40.0;
-        shape = px(
-            shape,
-            snap4(origin[0] - s * 0.5),
-            snap4(origin[1] - s * 0.5),
-            s,
-            s,
-            Color::WHITE,
-        );
-    }
-
-    let reach = pane[0].hypot(pane[1]);
-    for wave in 0..2u32 {
-        let local = age - wave as f32 * 0.08;
-        if local <= 0.0 {
-            continue;
-        }
-        let k = (local / 0.42).min(1.0);
-        let radius = 24.0 + k * reach * (0.55 + wave as f32 * 0.2);
-        let fade = if k < 0.7 { 1.0 } else { (1.0 - k) / 0.3 };
-        if fade <= 0.05 {
-            continue;
-        }
-        for i in 0..(28 + wave * 10) {
-            let ang = (i as f32 / (28.0 + wave as f32 * 10.0)) * std::f32::consts::TAU
-                + wave as f32 * 0.2;
-            let size = if i % 5 == 0 { 28.0 } else { 16.0 };
-            let x = snap4(origin[0] + radius * ang.cos() - size * 0.5);
-            let y = snap4(origin[1] + radius * ang.sin() - size * 0.5);
-            let color = colors[(i as usize + wave as usize) % colors.len()].alpha(fade);
-            shape = px(shape, x, y, size, size, color);
-        }
-    }
-
-    for i in 0..160u32 {
-        let delay = hash01(seed, i) * 0.42;
-        let local = age - delay;
-        if local <= 0.0 {
-            continue;
-        }
-        let span = (life - delay).max(0.2);
-        let k = (local / span).min(1.0);
-        let roll = hash01(seed, i.wrapping_add(17));
-        let (w, h) = if roll > 0.92 {
-            (48.0, 20.0)
-        } else if roll > 0.78 {
-            (36.0, 36.0)
-        } else if roll > 0.5 {
-            (28.0, 28.0)
-        } else {
-            (20.0, 20.0)
-        };
-        let x0 = hash01(seed, i.wrapping_add(3)) * (pane[0] - w).max(0.0);
-        let drift = (hash01(seed, i.wrapping_add(11)) - 0.5) * 140.0;
-        let speed = 380.0 + hash01(seed, i.wrapping_add(80)) * 720.0;
-        let x = snap4(x0 + drift * local);
-        let y = snap4(-h - 8.0 + speed * local);
-        let fade = if k < 0.82 { 1.0 } else { (1.0 - k) / 0.18 };
-        if fade <= 0.05 {
-            continue;
-        }
-        let color = colors[i as usize % colors.len()].alpha(fade);
-        shape = px(shape, x, y, w, h, color);
-    }
-    shape
-}
-
-fn snap4(v: f32) -> f32 {
-    (v / 4.0).round() * 4.0
-}
-
-fn hash01(seed: u32, i: u32) -> f32 {
-    let mut x = seed
-        .wrapping_mul(747796405)
-        .wrapping_add(i.wrapping_mul(2_891_336_453));
-    x = (x ^ (x >> 16)).wrapping_mul(0x7feb352d);
-    x = (x ^ (x >> 15)).wrapping_mul(0x846ca68b);
-    x ^= x >> 16;
-    (x & 0x00ff_ffff) as f32 / 16_777_216.0
 }
 
 fn init_prompt(k: &Kit, t: Theme, dir: PathBuf, busy: bool) -> El {
@@ -2939,7 +2874,7 @@ fn commit_panel(s: &GitBro, k: &Kit, t: Theme, d: &Rc<CommitDetail>) -> El {
         if has_message && !busy {
             button = button.on_press(|s: &mut GitBro| s.do_commit());
         }
-        button
+        button.child(effects::slot(effects::MARK_COMMIT))
     });
     content = content.child(
         row()
@@ -3456,7 +3391,7 @@ fn recent_picker(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
             .h_full()
             .padding(16.0)
             .center()
-            .fill(Color::BLACK.alpha(0.53))
+            .frosted()
             .on_press(|s: &mut GitBro| s.close_picker())
             .modal(false, |s: &mut GitBro| s.close_picker())
             .child(card),
@@ -3467,6 +3402,14 @@ fn recent_picker(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
 // ---------------------------------------------------------------------------
 // Dialog
 // ---------------------------------------------------------------------------
+
+/// "One commit" or "3 commits", for dialog notes.
+fn commits(n: usize) -> String {
+    match n {
+        1 => "One commit".to_owned(),
+        n => format!("{n} commits"),
+    }
+}
 
 fn dialog_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
     let Some(dialog) = &s.dialog else { return };
@@ -3534,12 +3477,35 @@ fn dialog_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
             &ic::TRASH,
             true,
         ),
+        DialogKind::Merge {
+            source,
+            into,
+            incoming,
+            fast_forward,
+        } => (
+            format!("Merge “{source}” into “{into}”?"),
+            match (incoming, fast_forward) {
+                (0, _) => format!("“{into}” already contains everything in “{source}”. Nothing changes."),
+                (n, true) => format!(
+                    "{} from “{source}” come into “{into}”. “{into}” only moves forward, no merge commit is created.",
+                    commits(*n),
+                ),
+                (n, false) => format!(
+                    "{} from “{source}” come into “{into}” with a new merge commit. If both branches changed the same lines, you resolve the conflicts afterwards.",
+                    commits(*n),
+                ),
+            },
+            "Merge",
+            &ic::MERGE,
+            false,
+        ),
     };
     let ready = match &dialog.kind {
         DialogKind::NewBranch { .. } => dialog
             .input
             .as_ref()
             .is_some_and(|i| !i.text.trim().is_empty()),
+        DialogKind::Merge { incoming, .. } => *incoming > 0,
         _ => true,
     };
     let busy = s.busy();
@@ -3608,7 +3574,7 @@ fn dialog_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
             .h_full()
             .padding(16.0)
             .center()
-            .fill(Color::BLACK.alpha(0.53))
+            .frosted()
             .on_press(|s: &mut GitBro| s.close_dialog())
             .modal(false, |s: &mut GitBro| s.close_dialog())
             .child(card),
@@ -3679,7 +3645,7 @@ fn about_view(k: &Kit, t: Theme, layers: &mut Vec<El>) {
             .h_full()
             .padding(16.0)
             .center()
-            .fill(Color::BLACK.alpha(0.53))
+            .frosted()
             .on_press(|s: &mut GitBro| s.about_open = false)
             .modal(false, |s: &mut GitBro| s.about_open = false)
             .child(card),
@@ -3823,7 +3789,7 @@ fn login_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
             .h_full()
             .padding(16.0)
             .center()
-            .fill(Color::BLACK.alpha(0.53))
+            .frosted()
             .modal(false, |s: &mut GitBro| s.cancel_login())
             .child(card),
     );

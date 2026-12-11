@@ -107,3 +107,9 @@ line_icon!(
     "gitbro-key",
     r#"<rect x="3" y="8" width="8" height="8" stroke="currentColor" stroke-width="2"/><path d="M11 12h10" stroke="currentColor" stroke-width="2"/><path d="M17 12v4" stroke="currentColor" stroke-width="2"/><path d="M21 12v3" stroke="currentColor" stroke-width="2"/>"#
 );
+// Toasts.
+line_icon!(
+    CHECK,
+    "gitbro-check",
+    r#"<path d="M4 12l5 5L20 6" stroke="currentColor" stroke-width="2"/>"#
+);

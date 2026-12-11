@@ -1,0 +1,239 @@
+//! Feedback effects: one-shot effects on buttons and the HEAD node, toasts, and new
+//! commits sliding into the history. `fx.rs` draws the effect slots this module marks.
+
+use std::collections::HashSet;
+use std::time::Duration;
+
+use git2::Oid;
+use rune::{Color, El, Tx, col, el};
+use rune_kit::{Kit, Toast};
+
+use crate::GitBro;
+use crate::theme::Theme;
+
+/// Effect slot marks. `fx::FIELD` (1) is the welcome background.
+pub(crate) const MARK_PUSH: u32 = 2;
+pub(crate) const MARK_PULL: u32 = 3;
+pub(crate) const MARK_HEAD: u32 = 4;
+pub(crate) const MARK_COMMIT: u32 = 5;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ShotKind {
+    /// A green ring out of a button whose operation succeeded.
+    Ripple,
+    /// Green sparks with the ripple.
+    Sparkles,
+    /// A button whose operation failed glows red and cools down.
+    Error,
+    /// The HEAD node glows and sprays sparks after a commit or push.
+    HeadGlow,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shot {
+    pub id: u32,
+    pub mark: u32,
+    pub kind: ShotKind,
+    /// Poll clock; NaN until the next poll stamps it. Only used to drop old shots.
+    born: f64,
+}
+
+struct ToastMsg {
+    id: u32,
+    title: String,
+    detail: Option<String>,
+    ok: bool,
+    /// Poll clock at which it goes; NaN until the next poll stamps it.
+    until: f64,
+}
+
+pub(crate) struct Effects {
+    pub shots: Vec<Shot>,
+    next: u32,
+    /// The slot that shimmers while the running operation is busy.
+    pub busy_mark: Option<u32>,
+    /// Commits that arrived with the last snapshot, newest first, and a nonce that remounts them.
+    fresh: Vec<Oid>,
+    pub fresh_nonce: u32,
+    /// Poll clock from which the fresh rows show; NaN until the next poll stamps it.
+    fresh_from: f64,
+    toasts: Vec<ToastMsg>,
+    now: f64,
+}
+
+impl Default for Effects {
+    fn default() -> Self {
+        Self {
+            shots: Vec::new(),
+            next: 1,
+            busy_mark: None,
+            fresh: Vec::new(),
+            fresh_nonce: 0,
+            fresh_from: f64::NEG_INFINITY,
+            toasts: Vec::new(),
+            now: 0.0,
+        }
+    }
+}
+
+impl Effects {
+    fn next_id(&mut self) -> u32 {
+        let id = self.next;
+        self.next = self.next.wrapping_add(1).max(1);
+        id
+    }
+
+    pub(crate) fn shoot(&mut self, mark: u32, kind: ShotKind) {
+        let id = self.next_id();
+        self.shots.push(Shot {
+            id,
+            mark,
+            kind,
+            born: f64::NAN,
+        });
+    }
+
+    pub(crate) fn toast(&mut self, title: String, detail: Option<String>, ok: bool) {
+        let id = self.next_id();
+        self.toasts.push(ToastMsg {
+            id,
+            title,
+            detail,
+            ok,
+            until: f64::NAN,
+        });
+        // Three at most.
+        if self.toasts.len() > 3 {
+            self.toasts.remove(0);
+        }
+    }
+
+    fn dismiss(&mut self, id: u32) {
+        self.toasts.retain(|t| t.id != id);
+    }
+
+    /// Notes which commits are new in `next` compared to `prev` of the same repository.
+    pub(crate) fn note_fresh(&mut self, prev: &[crate::git::Commit], next: &[crate::git::Commit]) {
+        if prev.is_empty() {
+            self.fresh.clear();
+            return;
+        }
+        let known: HashSet<Oid> = prev.iter().map(|c| c.oid).collect();
+        let fresh: Vec<Oid> = next
+            .iter()
+            .filter(|c| !c.wip && !known.contains(&c.oid))
+            .take(24)
+            .map(|c| c.oid)
+            .collect();
+        if !fresh.is_empty() {
+            self.fresh = fresh;
+            // The fresh rows mount hidden, then spring in a few frames later.
+            self.fresh_nonce = self.fresh_nonce.wrapping_add(1);
+            self.fresh_from = f64::NAN;
+        }
+    }
+
+    pub(crate) fn forget_fresh(&mut self) {
+        self.fresh.clear();
+    }
+
+    pub(crate) fn fresh_hidden(&self) -> bool {
+        !(self.now >= self.fresh_from)
+    }
+
+    /// Position of `oid` among the fresh commits, for the stagger delay.
+    pub(crate) fn fresh_rank(&self, oid: Oid) -> Option<usize> {
+        self.fresh.iter().position(|&o| o == oid)
+    }
+
+    pub(crate) fn shimmering(&self, mark: u32, busy: bool) -> bool {
+        busy && self.busy_mark == Some(mark)
+    }
+
+    /// Stamps and drops shots and toasts: (something changed on screen, the fresh rows show now).
+    pub(crate) fn tick(&mut self, time: f64, tx: &mut Tx) -> (bool, bool) {
+        let was_hidden = self.fresh_hidden();
+        self.now = time;
+        let mut changed = false;
+        if self.fresh_from.is_nan() {
+            // Long enough for the virtual list to build every new row hidden first.
+            self.fresh_from = time + 0.2;
+            tx.wake_after(Duration::from_millis(210));
+        }
+        let fresh_shown = was_hidden && !self.fresh_hidden();
+        changed |= fresh_shown;
+        for shot in &mut self.shots {
+            if shot.born.is_nan() {
+                shot.born = time;
+            }
+        }
+        let before = self.shots.len();
+        self.shots.retain(|s| time - s.born < 4.0);
+        changed |= self.shots.len() != before;
+        for toast in &mut self.toasts {
+            if toast.until.is_nan() {
+                toast.until = time + if toast.ok { 4.0 } else { 8.0 };
+            }
+        }
+        let before = self.toasts.len();
+        self.toasts.retain(|t| time < t.until);
+        changed |= self.toasts.len() != before;
+        if !self.shots.is_empty() || !self.toasts.is_empty() {
+            tx.wake_after(Duration::from_millis(250));
+        }
+        if self.fresh_hidden() {
+            tx.wake_after(Duration::from_millis(20));
+        }
+        (changed, fresh_shown)
+    }
+}
+
+/// An effect slot that covers its parent; the compositor decides what it draws.
+pub(crate) fn slot(mark: u32) -> El {
+    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+        .effect(mark)
+        .effect_bleed(32.0)
+        .inert()
+        .transition(rune::Transition::none())
+}
+
+pub(crate) trait Frosted {
+    /// The dimmed, frosted layer behind a modal card.
+    fn frosted(self) -> El;
+}
+
+impl Frosted for El {
+    fn frosted(self) -> El {
+        self.backdrop_blur(6.0).fill(Color::BLACK.alpha(0.3))
+    }
+}
+
+/// Results of git operations, stacked bottom right.
+pub(crate) fn toasts(s: &GitBro, k: &Kit, t: Theme) -> Option<El> {
+    if s.effects.toasts.is_empty() {
+        return None;
+    }
+    let mut list = Vec::new();
+    for msg in &s.effects.toasts {
+        let id = msg.id;
+        let (glyph, color) = if msg.ok {
+            (&crate::icons::CHECK, t.c(t.green))
+        } else {
+            (&crate::icons::WARNING, t.c(t.red))
+        };
+        let mut toast = Toast::new(format!("toast-{id}"), msg.title.clone())
+            .lead(rune::icon(glyph, 16.0).color(color))
+            .on_close(move |s: &mut GitBro| s.effects.dismiss(id));
+        if let Some(detail) = &msg.detail {
+            toast = toast.description(detail.clone());
+        }
+        list.push(toast.build(k));
+    }
+    Some(
+        col()
+            .key("toast-region")
+            .pin(None, None, Some(24.0), Some(44.0))
+            .gap(12.0)
+            .children(list),
+    )
+}

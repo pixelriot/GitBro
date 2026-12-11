@@ -786,6 +786,24 @@ pub fn merge(path: &Path, branch: &str) -> Result<String> {
     run(path, &["merge", "--no-edit", branch])
 }
 
+/// What merging `branch` into HEAD would do: the number of commits that come in, and whether
+/// HEAD only moves forward (a fast-forward, no merge commit).
+pub fn merge_preview(path: &Path, branch: &str) -> Result<(usize, bool)> {
+    let repo = Repository::discover(path).context("No Git repository found")?;
+    let tip = repo
+        .revparse_single(branch)
+        .and_then(|o| o.peel_to_commit())
+        .with_context(|| format!("Branch “{branch}” not found"))?
+        .id();
+    let head = repo.head()?.peel_to_commit()?.id();
+    let mut walk = repo.revwalk()?;
+    walk.push(tip)?;
+    walk.hide(head)?;
+    let incoming = walk.count();
+    let fast_forward = incoming > 0 && repo.graph_descendant_of(tip, head)?;
+    Ok((incoming, fast_forward))
+}
+
 pub fn abort_merge(path: &Path) -> Result<String> {
     run(path, &["merge", "--abort"])
 }
