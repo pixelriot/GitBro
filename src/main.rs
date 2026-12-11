@@ -1864,6 +1864,12 @@ fn row_action(
         .build(k, layers)
 }
 
+/// Shows `button` only while the pointer is over the entry it sits in (the nearest element with
+/// a hover), so a delete button doesn't invite a stray click. It stays where it is, invisible.
+fn on_hover_only(button: El) -> El {
+    el().group_opacity(0.0, 1.0).child(button)
+}
+
 /// A sidebar entry: `title` on top, the row's buttons below it if it has any, the accent bar
 /// on the left for the checked-out branch, and a hairline below that sets entries apart.
 fn sidebar_entry(
@@ -1957,7 +1963,7 @@ fn branch_item(
     let enabled = !s.busy();
     let doomed = target.name.clone();
     let delete = |layers: &mut Vec<El>| {
-        row_action(
+        on_hover_only(row_action(
             s,
             k,
             t,
@@ -1973,7 +1979,7 @@ fn branch_item(
             enabled,
             move |s| s.ask_delete_branch(doomed.clone(), remote),
             layers,
-        )
+        ))
     };
 
     let mut title = row()
@@ -2092,7 +2098,7 @@ fn stash_item(s: &GitBro, k: &Kit, t: Theme, stash: &StashInfo, layers: &mut Vec
             layers,
         ))
         .child(el().grow(1.0))
-        .child(row_action(
+        .child(on_hover_only(row_action(
             s,
             k,
             t,
@@ -2109,7 +2115,7 @@ fn stash_item(s: &GitBro, k: &Kit, t: Theme, stash: &StashInfo, layers: &mut Vec
                 });
             },
             layers,
-        ));
+        )));
     let title = row()
         .h(20.0)
         .w_full()
@@ -3204,7 +3210,7 @@ fn recent_rows(s: &GitBro, k: &Kit, t: Theme, prefix: &str) -> Vec<El> {
                         .grow(1.0)
                         .truncate(),
                 )
-                .child(
+                .child(on_hover_only(
                     el().key(format!("{prefix}-recent-x-{ix}"))
                         .size(24.0, 24.0)
                         .center()
@@ -3214,7 +3220,7 @@ fn recent_rows(s: &GitBro, k: &Kit, t: Theme, prefix: &str) -> Vec<El> {
                         .label("Remove from list")
                         .on_press(move |s: &mut GitBro| s.forget_recent(&remove))
                         .child(icon(&ic::TRASH, 12.0).color(t.c(t.subtext))),
-                )
+                ))
         })
         .collect()
 }
@@ -3274,7 +3280,7 @@ fn picker_row(s: &GitBro, k: &Kit, t: Theme, ix: usize, path: &Path, tips: &mut 
                 .child(title)
                 .child(text(dir).font(tiny(k)).color(t.c(t.subtext)).truncate()),
         )
-        .child(row_action(
+        .child(on_hover_only(row_action(
             s,
             k,
             t,
@@ -3286,7 +3292,7 @@ fn picker_row(s: &GitBro, k: &Kit, t: Theme, ix: usize, path: &Path, tips: &mut 
             true,
             move |s| s.forget_recent(&remove),
             tips,
-        ));
+        )));
     if ix == s.recent_sel {
         entry = entry.fill(t.c(t.selected));
     }
