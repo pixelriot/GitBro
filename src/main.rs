@@ -17,8 +17,9 @@ use git2::Oid;
 use graph::{Graph, GraphRow};
 use icons as ic;
 use rune::{
-    Align, AnimExt, AppSpec, Color, Cursor, Cx, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Shape,
-    TextEdit, TextStyle, Transition, Tx, Waker, canvas, col, el, icon, row, text,
+    Align, AnimExt, AppSpec, Color, Cursor, Cx, El, GrowthSpec, Key, KeyEvent, LoopSpec,
+    ScrollSpec, Shape, TextEdit, TextStyle, Transition, Tx, Waker, canvas, col, el, icon, row,
+    text,
 };
 use rune_kit::{Kit, RollingText, TextArea, TextInput, Tooltip};
 use std::{
@@ -188,6 +189,8 @@ pub(crate) struct GitBro {
     amend_prefill: Option<String>,
     /// A folder that was opened but isn't a Git repository yet: offer to create one.
     no_repo: Option<PathBuf>,
+    /// The repository being opened; an overlay covers the window until it has loaded.
+    loading: Option<PathBuf>,
     status_open: bool,
     start: Option<PathBuf>,
     tx: mpsc::Sender<Msg>,
@@ -233,6 +236,7 @@ fn init() -> GitBro {
         amend: false,
         amend_prefill: None,
         no_repo: None,
+        loading: None,
         status_open: false,
         start: start_repo(),
         tx,
@@ -262,6 +266,7 @@ fn setup(s: &mut GitBro, waker: Waker) {
     }
     s.waker = Some(waker);
     if let Some(path) = s.start.take() {
+        s.loading = Some(path.clone());
         s.reload(path, false);
     }
 }
@@ -647,6 +652,7 @@ impl GitBro {
             self.note_recent(&path);
         }
         self.set_status(Status::Busy("Loading repository…".into()));
+        self.loading = Some(path.clone());
         self.reload(path, false);
     }
 
@@ -1089,6 +1095,10 @@ fn on_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
             _ => false,
         };
     }
+    // Nothing to act on until the repository being opened is there.
+    if s.loading.is_some() {
+        return true;
+    }
     if ev.is_command('r') {
         s.toggle_recent();
         return true;
@@ -1181,6 +1191,9 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 if quiet && s.busy() {
                     return false;
                 }
+                if !quiet {
+                    s.loading = None;
+                }
                 s.set_snapshot(snapshot);
                 if !quiet {
                     s.set_status(Status::Idle);
@@ -1191,6 +1204,7 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 if quiet {
                     return false;
                 }
+                s.loading = None;
                 match err.downcast_ref::<git::NotARepo>() {
                     Some(git::NotARepo(dir)) => {
                         // Nothing of the previously open repository may stay on screen.
@@ -1361,6 +1375,9 @@ fn view(s: &GitBro, cx: &mut Cx<GitBro>) -> El {
     }
     if s.login.is_some() {
         login_view(s, k, t, &mut layers);
+    }
+    if let Some(path) = &s.loading {
+        loading_view(path, k, t, &mut layers);
     }
     if let Some(toasts) = effects::toasts(s, k, t) {
         layers.push(toasts);
@@ -3658,6 +3675,67 @@ fn about_view(k: &Kit, t: Theme, layers: &mut Vec<El>) {
     );
 }
 
+/// Covers the window while a repository opens: a spinning ring and the repository's name.
+/// It takes every press and key, so nothing of the previous repository can be acted on.
+fn loading_view(path: &Path, k: &Kit, t: Theme, layers: &mut Vec<El>) {
+    const SPIN: f32 = 40.0;
+    let name = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let spinner = el()
+        .role("progressbar")
+        .label("Loading repository")
+        .size(SPIN, SPIN)
+        .child(
+            icon(&ic::RING, SPIN)
+                .absolute(0.0, 0.0)
+                .color(t.c(t.accent))
+                .opacity(0.2),
+        )
+        .child(
+            icon(&ic::ARC, SPIN)
+                .absolute(0.0, 0.0)
+                .color(t.c(t.accent))
+                .looping(LoopSpec::rotation(0.9)),
+        );
+    let card = col()
+        .key("loading-card")
+        .w_full()
+        .max_w(360.0)
+        .padding(24.0)
+        .gap(12.0)
+        .items_center()
+        .fill(t.c(t.surface))
+        .border(1.0, t.c(t.selected))
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
+        .child(spinner)
+        .child(
+            text(format!("Opening {name}"))
+                .font(bold(k.ty.ui))
+                .color(t.c(t.text))
+                .truncate(),
+        )
+        .child(
+            text(path.display().to_string())
+                .font(xs(k))
+                .color(t.c(t.subtext))
+                .truncate(),
+        );
+    layers.push(
+        el().key("loading-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .center()
+            .frosted()
+            .on_press(|_: &mut GitBro| {})
+            .modal(false, |_: &mut GitBro| {})
+            .child(card),
+    );
+}
+
 /// The login dialog for a git or ssh prompt. Unlike `dialog_view`, a press beside the card
 /// does not close it: that would cancel the operation behind it by accident.
 fn login_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
@@ -3809,6 +3887,8 @@ fn status_text(s: &GitBro) -> (String, Color) {
     let t = s.theme;
     match &s.status {
         Status::Idle => (String::new(), t.c(t.subtext)),
+        // The loading overlay already says it.
+        Status::Busy(_) if s.loading.is_some() => (String::new(), t.c(t.subtext)),
         Status::Busy(msg) => (msg.clone(), t.c(t.accent)),
         Status::Done(msg) => (msg.clone(), t.c(t.green)),
         Status::Failed(msg) => (msg.clone(), t.c(t.red)),

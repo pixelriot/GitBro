@@ -113,3 +113,14 @@ line_icon!(
     "gitbro-check",
     r#"<path d="M4 12l5 5L20 6" stroke="currentColor" stroke-width="2"/>"#
 );
+line_icon!(
+    RING,
+    "gitbro-ring",
+    r#"<circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2.5" fill="none"/>"#
+);
+// A third of `RING`, from 12 o'clock clockwise, for the loading spinner.
+line_icon!(
+    ARC,
+    "gitbro-arc",
+    r#"<path d="M12 3A9 9 0 0 1 19.794 16.5" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" fill="none"/>"#
+);
