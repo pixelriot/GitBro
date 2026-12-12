@@ -49,6 +49,14 @@ enum Status {
     Failed(String),
 }
 
+/// Shown on the branch chip. Checking is a fetch that does not move HEAD.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoteWatch {
+    Idle,
+    Checking,
+    Pulling,
+}
+
 #[derive(Clone, PartialEq)]
 struct BranchRef {
     name: String,
@@ -132,8 +140,19 @@ enum OpKind {
 enum Msg {
     Loaded {
         quiet: bool,
+        /// `snap_token` when this reread started. A newer check drops an older one.
+        token: u64,
         result: Result<Snapshot>,
     },
+    /// A background fetch finished. `id` is the check that started it.
+    Checked {
+        id: u64,
+        path: PathBuf,
+        op_gen: u64,
+        result: Result<Snapshot>,
+    },
+    /// A running pull moved on to the next step.
+    Progress(String),
     Detail {
         oid: Oid,
         result: Result<CommitDetail>,
@@ -191,6 +210,17 @@ pub(crate) struct GitBro {
     no_repo: Option<PathBuf>,
     /// The repository being opened; an overlay covers the window until it has loaded.
     loading: Option<PathBuf>,
+    /// Remote check or pull, drawn on the branch chip.
+    /// Checking is not `Status::Busy`: the status line stays as it was, and the chip
+    /// says "checking…". Git actions wait so they don't fight the fetch for the lock.
+    watch: RemoteWatch,
+    /// Bumped for each check. A fetch that finishes late cannot overwrite a newer one.
+    check_id: u64,
+    /// Bumped when a git action starts. A check that began earlier drops its snapshot.
+    op_gen: u64,
+    /// Bumped when a remote check applies a snapshot, so an older reread cannot
+    /// put stale ahead/behind counts back.
+    snap_token: u64,
     status_open: bool,
     start: Option<PathBuf>,
     tx: mpsc::Sender<Msg>,
@@ -237,6 +267,10 @@ fn init() -> GitBro {
         amend_prefill: None,
         no_repo: None,
         loading: None,
+        watch: RemoteWatch::Idle,
+        check_id: 0,
+        op_gen: 0,
+        snap_token: 0,
         status_open: false,
         start: start_repo(),
         tx,
@@ -291,6 +325,11 @@ impl GitBro {
 
     fn busy(&self) -> bool {
         matches!(self.status, Status::Busy(_))
+    }
+
+    /// A git command is running, or a remote check holds the repository.
+    fn git_busy(&self) -> bool {
+        self.busy() || self.watch == RemoteWatch::Checking
     }
 
     fn wip_visible(&self) -> bool {
@@ -368,6 +407,7 @@ impl GitBro {
     }
 
     fn clear_repo(&mut self) {
+        self.watch = RemoteWatch::Idle;
         self.snapshot = None;
         self.graph = Graph {
             rows: Vec::new(),
@@ -388,9 +428,47 @@ impl GitBro {
     fn reload(&self, path: PathBuf, quiet: bool) {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
+        let token = self.snap_token;
         std::thread::spawn(move || {
             let result = git::load(&path);
-            let _ = tx.send(Msg::Loaded { quiet, result });
+            let _ = tx.send(Msg::Loaded {
+                quiet,
+                token,
+                result,
+            });
+            if let Some(wake) = waker {
+                wake();
+            }
+        });
+    }
+
+    /// Fetches remote-tracking branches without moving HEAD. The branch chip says "checking…"
+    /// until the snapshot comes back. Skipped while a git command or another check is running.
+    fn start_check(&mut self) {
+        if self.git_busy() || self.watch != RemoteWatch::Idle {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if !snapshot.has_remote {
+            return;
+        }
+        let path = snapshot.path.clone();
+        self.check_id = self.check_id.wrapping_add(1);
+        let id = self.check_id;
+        let op_gen = self.op_gen;
+        self.watch = RemoteWatch::Checking;
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let result = git::fetch(&path).and_then(|_| git::load(&path));
+            let _ = tx.send(Msg::Checked {
+                id,
+                path,
+                op_gen,
+                result,
+            });
             if let Some(wake) = waker {
                 wake();
             }
@@ -414,8 +492,12 @@ impl GitBro {
         op: impl FnOnce(&Path) -> Result<String> + Send + 'static,
     ) {
         let Some(path) = self.path() else { return };
-        if self.busy() {
+        if self.git_busy() {
             return;
+        }
+        self.op_gen = self.op_gen.wrapping_add(1);
+        if kind == OpKind::Pull {
+            self.watch = RemoteWatch::Pulling;
         }
         self.set_status(Status::Busy(label.to_owned()));
         self.effects.busy_mark = match kind {
@@ -444,7 +526,7 @@ impl GitBro {
     }
 
     fn do_commit(&mut self) {
-        if self.busy() {
+        if self.git_busy() {
             return;
         }
         let message = self.commit.text.trim().to_owned();
@@ -465,7 +547,7 @@ impl GitBro {
 
     /// The amend switch: starts the message from the last commit's, unless something is typed.
     fn set_amend(&mut self, on: bool) {
-        if self.busy() {
+        if self.git_busy() {
             return;
         }
         if !on {
@@ -643,6 +725,9 @@ impl GitBro {
         self.commit.focused = false;
         self.detail_epoch += 1;
         self.diff_epoch += 1;
+        // Drop a check or reread that still belongs to the repository that was on screen.
+        self.watch = RemoteWatch::Idle;
+        self.snap_token = self.snap_token.wrapping_add(1);
         // Opening the repository already on screen is how a removed entry gets back on the list.
         if self
             .snapshot
@@ -787,7 +872,7 @@ impl GitBro {
     }
 
     fn init_repo(&mut self, dir: PathBuf) {
-        if self.busy() {
+        if self.git_busy() {
             return;
         }
         self.set_status(Status::Busy("Creating Git repository…".into()));
@@ -1146,6 +1231,7 @@ fn on_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
 fn on_focus(s: &mut GitBro, focused: bool, _tx: &mut Tx) {
     if focused {
         s.refresh();
+        s.start_check();
     }
 }
 
@@ -1186,37 +1272,87 @@ fn poll(s: &mut GitBro, time: f64, tx: &mut Tx) -> bool {
 
 fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
     match msg {
-        Msg::Loaded { quiet, result } => match result {
-            Ok(snapshot) => {
-                if quiet && s.busy() {
-                    return false;
-                }
-                if !quiet {
-                    s.loading = None;
-                }
-                s.set_snapshot(snapshot);
-                if !quiet {
-                    s.set_status(Status::Idle);
-                }
-                true
+        Msg::Loaded {
+            quiet,
+            token,
+            result,
+        } => {
+            // A check has already published newer remote-tracking refs.
+            if token != s.snap_token {
+                return false;
             }
-            Err(err) => {
-                if quiet {
-                    return false;
+            match result {
+                Ok(snapshot) => {
+                    if quiet && s.busy() {
+                        return false;
+                    }
+                    if !quiet {
+                        s.loading = None;
+                    }
+                    s.set_snapshot(snapshot);
+                    if !quiet {
+                        s.set_status(Status::Idle);
+                        s.start_check();
+                    }
+                    true
                 }
-                s.loading = None;
-                match err.downcast_ref::<git::NotARepo>() {
-                    Some(git::NotARepo(dir)) => {
-                        // Nothing of the previously open repository may stay on screen.
-                        s.clear_repo();
-                        s.no_repo = Some(dir.clone());
+                Err(err) => {
+                    if quiet {
+                        return false;
+                    }
+                    s.loading = None;
+                    match err.downcast_ref::<git::NotARepo>() {
+                        Some(git::NotARepo(dir)) => {
+                            // Nothing of the previously open repository may stay on screen.
+                            s.clear_repo();
+                            s.no_repo = Some(dir.clone());
+                            s.set_status(Status::Idle);
+                        }
+                        None => s.fail(format!("{err:#}")),
+                    }
+                    true
+                }
+            }
+        }
+        Msg::Checked {
+            id,
+            path,
+            op_gen,
+            result,
+        } => {
+            // A later check, a repository switch, or a pull took over.
+            let current = s.watch == RemoteWatch::Checking
+                && id == s.check_id
+                && s.snapshot.as_ref().is_some_and(|snap| snap.path == path);
+            if !current {
+                return false;
+            }
+            s.watch = RemoteWatch::Idle;
+            if op_gen != s.op_gen || s.busy() {
+                return true;
+            }
+            match result {
+                Ok(snapshot) => {
+                    // Quiet rereads that started before this fetch must not restore old counts.
+                    s.snap_token = s.snap_token.wrapping_add(1);
+                    s.set_snapshot(snapshot);
+                    if matches!(&s.status, Status::Failed(msg) if msg.starts_with("Could not check the remote."))
+                    {
                         s.set_status(Status::Idle);
                     }
-                    None => s.fail(format!("{err:#}")),
                 }
-                true
+                Err(err) => s.fail(format!("Could not check the remote.\n{err:#}")),
             }
-        },
+            true
+        }
+        Msg::Progress(text) => {
+            if matches!(s.status, Status::Busy(_)) {
+                s.set_status(Status::Busy(text));
+                true
+            } else {
+                false
+            }
+        }
         Msg::Detail { oid, result } => {
             // The user may have moved on while this was loading.
             let Some(view) = s.detail.as_mut().filter(|d| d.oid == oid) else {
@@ -1256,7 +1392,21 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
         } => {
             let fx_mark = s.effects.busy_mark;
             let cancelled = std::mem::take(&mut s.login_cancelled);
+            // Opening another repository while this command ran: its result belongs over there.
+            let same_repo = match &loaded {
+                Ok(snapshot) => {
+                    s.loading.as_ref().is_none_or(|path| path == &snapshot.path)
+                        && s.snapshot.as_ref().map(|current| &current.path) == Some(&snapshot.path)
+                }
+                Err(_) => s.loading.is_none() && s.snapshot.is_some(),
+            };
+            if s.watch == RemoteWatch::Pulling && same_repo {
+                s.watch = RemoteWatch::Idle;
+            }
             s.login_password = None;
+            if !same_repo {
+                return false;
+            }
             if let Ok(snapshot) = loaded {
                 s.set_snapshot(snapshot);
                 s.reload_wip_detail();
@@ -1604,9 +1754,19 @@ fn count_badge(k: &Kit, key: &str, arrow: &str, n: usize, color: Color) -> El {
 // Toolbar
 // ---------------------------------------------------------------------------
 
+/// The second beat on the branch chip: activity first, otherwise how far behind.
+fn branch_note(s: &GitBro, behind: usize) -> Option<String> {
+    match s.watch {
+        RemoteWatch::Checking => Some("checking…".into()),
+        RemoteWatch::Pulling => Some("pulling…".into()),
+        RemoteWatch::Idle if behind > 0 => Some(format!("{behind} behind")),
+        RemoteWatch::Idle => None,
+    }
+}
+
 fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
     let has_repo = s.snapshot.is_some();
-    let busy = s.busy();
+    let busy = s.git_busy();
     let merging = s.snapshot.as_ref().is_some_and(|s| s.merging);
     let name = s
         .snapshot
@@ -1629,22 +1789,26 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
 
     let mut cols = vec![repo_button];
     if let Some(branch) = branch {
-        cols.push(
-            row()
-                .h(24.0)
-                .px(8.0)
-                .gap(6.0)
-                .items_center()
-                .fill(t.c(t.border))
-                .child(icon(&ic::BRANCH, 13.0).color(t.c(t.accent)))
-                .child(
-                    text(branch)
-                        .font(k.ty.ui)
-                        .color(t.c(t.accent))
-                        .max_w(240.0)
-                        .truncate(),
-                ),
-        );
+        let mut chip = row()
+            .h(24.0)
+            .px(8.0)
+            .gap(6.0)
+            .items_center()
+            .fill(t.c(t.border))
+            .child(icon(&ic::BRANCH, 13.0).color(t.c(t.accent)))
+            .child(
+                text(branch)
+                    .font(k.ty.ui)
+                    .color(t.c(t.accent))
+                    .max_w(240.0)
+                    .truncate(),
+            );
+        if let Some(note) = branch_note(s, behind) {
+            chip = chip
+                .child(text("·").font(k.ty.ui).color(t.c(t.subtext)))
+                .child(text(note).font(k.ty.ui).color(t.c(t.accent)));
+        }
+        cols.push(chip);
     }
     cols.push(el().grow(1.0));
 
@@ -1663,7 +1827,17 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
     }
 
     let mut pull = tool_button(k, t, &ic::PULL, "Pull", has_repo && !busy, |s| {
-        s.run("Pull…", OpKind::Pull, git::sync)
+        let tx = s.tx.clone();
+        let waker = s.waker.clone();
+        s.run("Fetching…", OpKind::Pull, move |path| {
+            let mut report = |step: &str| {
+                let _ = tx.send(Msg::Progress(step.to_owned()));
+                if let Some(wake) = waker.clone() {
+                    wake();
+                }
+            };
+            git::sync_reporting(path, &mut report)
+        })
     });
     if behind > 0 {
         pull = pull.child(count_badge(k, "behind-count", "↓", behind, t.c(t.accent)));
@@ -1977,7 +2151,7 @@ fn branch_item(
         badge.push_str(&format!("↓{}", branch.behind));
     }
 
-    let enabled = !s.busy();
+    let enabled = !s.git_busy();
     let doomed = target.name.clone();
     let delete = |layers: &mut Vec<El>| {
         on_hover_only(row_action(
@@ -2074,7 +2248,7 @@ fn branch_item(
         s.select_branch(&clicked, remote, tx);
     })
     .on_double_press(move |s: &mut GitBro| {
-        if !double.is_head && !s.busy() {
+        if !double.is_head && !s.git_busy() {
             let (name, remote) = (double.name.clone(), remote);
             s.run("Checkout…", OpKind::Plain, move |p| {
                 git::checkout(p, &name, remote)
@@ -2092,7 +2266,7 @@ fn stash_item(s: &GitBro, k: &Kit, t: Theme, stash: &StashInfo, layers: &mut Vec
         .or_else(|| stash.message.strip_prefix("On "))
         .unwrap_or(&stash.message)
         .to_owned();
-    let enabled = !s.busy();
+    let enabled = !s.git_busy();
     let index = stash.index;
     let message = stash.message.clone();
 
@@ -2162,7 +2336,7 @@ fn stash_item(s: &GitBro, k: &Kit, t: Theme, stash: &StashInfo, layers: &mut Vec
 
 fn history(s: &GitBro, cx: &mut Cx<GitBro>, k: &Kit, t: Theme) -> El {
     if let Some(dir) = &s.no_repo {
-        return field(init_prompt(k, t, dir.clone(), s.busy()));
+        return field(init_prompt(k, t, dir.clone(), s.git_busy()));
     }
     let Some(snapshot) = &s.snapshot else {
         return field(welcome(s, k, t));
@@ -2806,7 +2980,7 @@ fn file_row(s: &GitBro, k: &Kit, t: Theme, ix: usize, file: &FileDiff, selected:
 }
 
 fn commit_panel(s: &GitBro, k: &Kit, t: Theme, d: &Rc<CommitDetail>) -> El {
-    let busy = s.busy();
+    let busy = s.git_busy();
     let snapshot = s.snapshot.as_ref();
     let has_remote = snapshot.is_some_and(|s| s.has_remote);
     let head = snapshot.and_then(|s| s.local.iter().find(|b| b.is_head));
@@ -3531,7 +3705,7 @@ fn dialog_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
         DialogKind::Merge { incoming, .. } => *incoming > 0,
         _ => true,
     };
-    let busy = s.busy();
+    let busy = s.git_busy();
     let placeholder = match &dialog.kind {
         DialogKind::NewBranch { .. } => "Branch name",
         DialogKind::Stash => "Name (optional)",

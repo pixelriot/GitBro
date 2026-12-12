@@ -640,13 +640,26 @@ fn explain_auth_failure(output: &str) -> Option<String> {
     None
 }
 
+/// Downloads remote-tracking branches and prunes the ones that are gone.
+/// Does not move the current branch or touch the worktree.
+pub fn fetch(path: &Path) -> Result<String> {
+    run(path, &["fetch", "--all", "--prune"])
+}
+
 /// Fetches all remotes and fast-forwards the current branch to its upstream.
 ///
 /// A dirty worktree does not block that fast-forward: the uncommitted changes, untracked files
 /// included, are stashed for the update and restored afterwards. Diverged branches are left
 /// alone — merging them is a decision the user makes explicitly.
 pub fn sync(path: &Path) -> Result<String> {
-    run(path, &["fetch", "--all", "--prune"])?;
+    sync_reporting(path, &mut |_| {})
+}
+
+/// Like `sync`, and calls `report` with each step before it starts ("Fetching origin…",
+/// "Fast-forwarding main, 2 commits…", "Setting changes aside…", "Restoring changes…").
+pub fn sync_reporting(path: &Path, report: &mut dyn FnMut(&str)) -> Result<String> {
+    report(&fetch_label(path));
+    fetch(path)?;
     if run(path, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_err() {
         return Ok("Fetch done. The branch has no upstream, so there is nothing to pull.".into());
     }
@@ -663,7 +676,7 @@ pub fn sync(path: &Path) -> Result<String> {
         (ahead, 0) => Ok(format!(
             "Up to date. {ahead} local commits are not pushed yet."
         )),
-        (0, behind) => fast_forward(path, behind),
+        (0, behind) => fast_forward(path, behind, report),
         (ahead, behind) => bail!(
             "Local (↑{ahead}) and remote (↓{behind}) have diverged, so nothing was merged.\n\
              To merge: click the remote branch in the sidebar and choose “Merge into …”."
@@ -671,14 +684,41 @@ pub fn sync(path: &Path) -> Result<String> {
     }
 }
 
+/// "Fetching origin…" when there is one remote, otherwise a line that covers every remote.
+fn fetch_label(path: &Path) -> String {
+    let remotes = run(path, &["remote"]).unwrap_or_default();
+    let mut names = remotes
+        .lines()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match (names.next(), names.next()) {
+        (Some(one), None) => format!("Fetching {one}…"),
+        (Some(_), Some(_)) => "Fetching remotes…".into(),
+        _ => "Fetching…".into(),
+    }
+}
+
+fn current_branch(path: &Path) -> String {
+    run(path, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "HEAD".into())
+}
+
 /// Fast-forwards to the upstream. If local changes would be overwritten, stashes them first
 /// (untracked files included) and puts them back afterwards. The stash is popped again even
 /// when the fast-forward fails, so a WIP is never left hidden behind a failed pull.
-fn fast_forward(path: &Path, behind: usize) -> Result<String> {
+fn fast_forward(path: &Path, behind: usize, report: &mut dyn FnMut(&str)) -> Result<String> {
     let pulled = format!("Pulled {behind} new commits.");
+    let noun = if behind == 1 { "commit" } else { "commits" };
+    let step = format!("Fast-forwarding {}, {behind} {noun}…", current_branch(path));
+    report(&step);
     match run(path, &["merge", "--ff-only", "@{upstream}"]) {
         Ok(_) => Ok(pulled),
-        Err(err) if can_set_aside_for_pull(path) => fast_forward_with_stash(path, &pulled, err),
+        Err(err) if can_set_aside_for_pull(path) => {
+            report("Setting changes aside…");
+            fast_forward_with_stash(path, &pulled, err, report, &step)
+        }
         Err(err) => Err(err),
     }
 }
@@ -710,7 +750,13 @@ fn stash_len(path: &Path) -> Result<usize> {
     Ok(list.lines().filter(|line| !line.is_empty()).count())
 }
 
-fn fast_forward_with_stash(path: &Path, pulled: &str, blocked: anyhow::Error) -> Result<String> {
+fn fast_forward_with_stash(
+    path: &Path,
+    pulled: &str,
+    blocked: anyhow::Error,
+    report: &mut dyn FnMut(&str),
+    step: &str,
+) -> Result<String> {
     let before = stash_len(path)?;
     let output = match stash_push(path, "uncommitted changes during pull") {
         Ok(output) => output,
@@ -727,7 +773,9 @@ fn fast_forward_with_stash(path: &Path, pulled: &str, blocked: anyhow::Error) ->
         return Err(blocked);
     }
     // The newest stash is the one just created. Pop that exact entry, even if the update fails.
+    report(step);
     let updated = run(path, &["merge", "--ff-only", "@{upstream}"]);
+    report("Restoring changes…");
     let restored = stash_pop(path, 0);
     match (updated, restored) {
         (Ok(_), Ok(_)) => Ok(pulled.to_owned()),
@@ -1295,6 +1343,70 @@ mod tests {
         assert!(msg.contains("up to date"), "{msg}");
         assert!(load(&b).unwrap().stashes.is_empty());
         assert_eq!(fs::read_to_string(b.join("a.txt")).unwrap(), "wip\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A fetch refreshes the behind count and leaves the checked-out commit where it is.
+    #[test]
+    fn fetch_updates_behind_without_moving_head() {
+        let (root, a, b) = remote_pair("fetch-behind");
+        commit(&a, "a.txt", "2\n");
+        push(&a, false).unwrap();
+
+        let before = load(&b).unwrap();
+        assert_eq!(
+            before.local[0].behind, 0,
+            "the remote-tracking ref is stale"
+        );
+        fetch(&b).unwrap();
+        let after = load(&b).unwrap();
+        assert_eq!(after.local[0].behind, 1);
+        assert_eq!(after.local[0].tip, before.local[0].tip);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_reports_fetch_and_fast_forward() {
+        let (root, a, b) = remote_pair("sync-steps");
+        commit(&a, "a.txt", "2\n");
+        commit(&a, "b.txt", "b\n");
+        push(&a, false).unwrap();
+
+        let mut steps = Vec::new();
+        let msg = sync_reporting(&b, &mut |step| steps.push(step.to_owned())).unwrap();
+        assert!(msg.contains("Pulled 2 new commits"), "{msg}");
+        assert_eq!(
+            steps,
+            ["Fetching origin…", "Fast-forwarding main, 2 commits…",]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sync_reports_setting_changes_aside() {
+        let (root, a, b) = remote_pair("sync-steps-stash");
+        fs::write(a.join("a.txt"), "top\nmid\nbottom\n").unwrap();
+        sh(&a, &["commit", "-q", "-am", "three lines"]);
+        push(&a, false).unwrap();
+        sync(&b).unwrap();
+
+        fs::write(b.join("a.txt"), "top\nmid\nlocal\n").unwrap();
+        fs::write(a.join("a.txt"), "remote\nmid\nbottom\n").unwrap();
+        sh(&a, &["commit", "-q", "-am", "remote top"]);
+        push(&a, false).unwrap();
+
+        let mut steps = Vec::new();
+        sync_reporting(&b, &mut |step| steps.push(step.to_owned())).unwrap();
+        assert_eq!(
+            steps,
+            [
+                "Fetching origin…",
+                "Fast-forwarding main, 1 commit…",
+                "Setting changes aside…",
+                "Fast-forwarding main, 1 commit…",
+                "Restoring changes…",
+            ]
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
