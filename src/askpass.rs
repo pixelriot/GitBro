@@ -2,40 +2,45 @@
 //!
 //! Both run the program named in `GIT_ASKPASS` / `SSH_ASKPASS` with the prompt as its only
 //! argument and read the answer from its stdout. GitBro names its own binary there. Started
-//! that way, it forwards the prompt over a Unix socket to the running window, which shows a
-//! sign-in dialog, and prints what the user entered. A cancelled dialog exits with status 1,
-//! and git gives up on the operation.
+//! that way, it forwards the prompt to the running window, which shows a sign-in dialog, and
+//! prints what the user entered. A cancelled dialog exits with status 1, and git gives up on
+//! the operation.
 //!
-//! The socket sits in a directory only this user can enter, since whoever reaches it can put
-//! a password prompt in front of the user.
-//!
-//! Elsewhere than on Unix there is no dialog yet: `listen` fails, and git asks through its
-//! own credential helper (on Windows the Git Credential Manager) or fails with a hint.
+//! Whoever reaches the window can put a password prompt in front of the user. So every
+//! request carries a random token that only git's environment knows, and on Unix the prompt
+//! travels over a socket in a directory only this user can enter. Windows has no such
+//! socket in the standard library: there it travels over TCP on 127.0.0.1, and the token is
+//! what keeps other programs out.
 
+#[cfg(not(unix))]
+use std::net::{TcpListener as Listener, TcpStream as Stream};
 #[cfg(unix)]
-use std::{
-    io::{Read, Write},
-    os::unix::{
-        fs::DirBuilderExt,
-        net::{UnixListener, UnixStream},
-    },
-    time::Duration,
+use std::os::unix::{
+    fs::DirBuilderExt,
+    net::{UnixListener as Listener, UnixStream as Stream},
 };
 use std::{
-    path::{Path, PathBuf},
+    ffi::{OsStr, OsString},
+    io::{self, Read, Write},
+    net::Shutdown,
     sync::mpsc,
+    time::Duration,
 };
 
 /// Set on git's environment; its presence turns the GitBro binary into the askpass helper.
+/// It names the socket (Unix) or the address on 127.0.0.1 (elsewhere) of the window.
 pub const SOCKET_ENV: &str = "GITBRO_ASKPASS_SOCKET";
+/// The secret a request must start with.
+pub const TOKEN_ENV: &str = "GITBRO_ASKPASS_TOKEN";
 
 /// Leads a reply that carries an answer. A reply without it means the user cancelled, so an
 /// empty answer (an SSH key without passphrase) stays distinct from a cancel.
-#[cfg(unix)]
 const ANSWER: u8 = 1;
 
+/// Token, newline, prompt. Real prompts are a line or two.
+const MAX_REQUEST: u64 = 16 * 1024;
+
 /// A prompt waiting for the user. Dropping it unanswered counts as a cancel.
-#[cfg_attr(not(unix), allow(dead_code))]
 pub struct Request {
     pub prompt: String,
     reply: mpsc::Sender<Option<String>>,
@@ -49,14 +54,15 @@ impl Request {
 
 /// Runs the helper side and exits if git started this process as its askpass program.
 pub fn run_if_helper() {
-    let Some(socket) = std::env::var_os(SOCKET_ENV) else {
+    let Some(endpoint) = std::env::var_os(SOCKET_ENV) else {
         return;
     };
+    let token = std::env::var(TOKEN_ENV).unwrap_or_default();
     let mut args = std::env::args().skip(1);
     let (Some(prompt), None) = (args.next(), args.next()) else {
         return;
     };
-    let code = match ask(Path::new(&socket), &prompt) {
+    let code = match ask(&endpoint, &token, &prompt) {
         Ok(Some(answer)) => {
             println!("{answer}");
             0
@@ -70,12 +76,24 @@ pub fn run_if_helper() {
     std::process::exit(code);
 }
 
-/// Sends `prompt` to the window listening on `socket` and waits for the user's answer.
 #[cfg(unix)]
-fn ask(socket: &Path, prompt: &str) -> std::io::Result<Option<String>> {
-    let mut stream = UnixStream::connect(socket)?;
-    stream.write_all(prompt.as_bytes())?;
-    stream.shutdown(std::net::Shutdown::Write)?;
+fn connect(endpoint: &OsStr) -> io::Result<Stream> {
+    Stream::connect(endpoint)
+}
+
+#[cfg(not(unix))]
+fn connect(endpoint: &OsStr) -> io::Result<Stream> {
+    let addr = endpoint
+        .to_str()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "bad askpass address"))?;
+    Stream::connect(addr)
+}
+
+/// Sends `prompt` to the window listening at `endpoint` and waits for the user's answer.
+fn ask(endpoint: &OsStr, token: &str, prompt: &str) -> io::Result<Option<String>> {
+    let mut stream = connect(endpoint)?;
+    stream.write_all(format!("{token}\n{prompt}").as_bytes())?;
+    stream.shutdown(Shutdown::Write)?;
     let mut reply = Vec::new();
     stream.read_to_end(&mut reply)?;
     Ok(match reply.split_first() {
@@ -84,30 +102,27 @@ fn ask(socket: &Path, prompt: &str) -> std::io::Result<Option<String>> {
     })
 }
 
-#[cfg(not(unix))]
-fn ask(_socket: &Path, _prompt: &str) -> std::io::Result<Option<String>> {
-    Err(unsupported())
+/// Starts listening for prompts and returns the variables git's environment needs to reach
+/// it. `on_request` runs on a background thread, once per prompt, one prompt at a time.
+pub fn listen(
+    on_request: impl Fn(Request) + Send + 'static,
+) -> io::Result<Vec<(&'static str, OsString)>> {
+    let (listener, endpoint) = bind()?;
+    let token = new_token();
+    let expected = token.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(stream) = stream else { continue };
+            // Prompts are served one after another; git never asks two things at once.
+            let _ = serve(stream, &expected, &on_request);
+        }
+    });
+    Ok(vec![(SOCKET_ENV, endpoint), (TOKEN_ENV, token.into())])
 }
 
-#[cfg(not(unix))]
-fn unsupported() -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "the sign-in dialog needs Unix sockets",
-    )
-}
-
-/// Starts listening for prompts and returns the socket path for git's environment.
-/// `on_request` runs on a background thread, once per prompt, one prompt at a time.
-#[cfg(not(unix))]
-pub fn listen(_on_request: impl Fn(Request) + Send + 'static) -> std::io::Result<PathBuf> {
-    Err(unsupported())
-}
-
-/// Starts listening for prompts and returns the socket path for git's environment.
-/// `on_request` runs on a background thread, once per prompt, one prompt at a time.
 #[cfg(unix)]
-pub fn listen(on_request: impl Fn(Request) + Send + 'static) -> std::io::Result<PathBuf> {
+fn bind() -> io::Result<(Listener, OsString)> {
+    use std::path::PathBuf;
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|p| p.is_dir())
@@ -117,27 +132,56 @@ pub fn listen(on_request: impl Fn(Request) + Send + 'static) -> std::io::Result<
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
     let socket = dir.join("askpass.sock");
-    let listener = UnixListener::bind(&socket)?;
-
-    std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            // Prompts are served one after another; git never asks two things at once.
-            let _ = serve(stream, &on_request);
-        }
-    });
-    Ok(socket)
+    let listener = Listener::bind(&socket)?;
+    Ok((listener, socket.into_os_string()))
 }
 
-#[cfg(unix)]
-fn serve(mut stream: UnixStream, on_request: &impl Fn(Request)) -> std::io::Result<()> {
+/// Loopback only: nothing outside this machine can connect, and no firewall asks.
+#[cfg(not(unix))]
+fn bind() -> io::Result<(Listener, OsString)> {
+    let listener = Listener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    Ok((listener, addr.to_string().into()))
+}
+
+/// 128 unguessable bits as hex. `RandomState` keys SipHash from the operating system's
+/// random source, so its hashes serve without another dependency.
+fn new_token() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let state = std::collections::hash_map::RandomState::new();
+    (0u8..2)
+        .map(|i| {
+            let mut hasher = state.build_hasher();
+            hasher.write_u8(i);
+            format!("{:016x}", hasher.finish())
+        })
+        .collect()
+}
+
+/// Compares without stopping at the first difference, so timing tells nothing about the token.
+fn same_token(a: &str, b: &str) -> bool {
+    a.len() == b.len()
+        && a.bytes()
+            .zip(b.bytes())
+            .fold(0, |acc, (x, y)| acc | (x ^ y))
+            == 0
+}
+
+fn serve(mut stream: Stream, token: &str, on_request: &impl Fn(Request)) -> io::Result<()> {
     // A client that never finishes its prompt must not block the next one forever.
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut prompt = Vec::new();
-    (&mut stream).take(16 * 1024).read_to_end(&mut prompt)?;
+    let mut request = Vec::new();
+    (&mut stream).take(MAX_REQUEST).read_to_end(&mut request)?;
+    let request = String::from_utf8_lossy(&request);
+    let Some((sent, prompt)) = request.split_once('\n') else {
+        return Ok(());
+    };
+    if !same_token(sent, token) {
+        return Ok(());
+    }
     let (reply, answer) = mpsc::channel();
     on_request(Request {
-        prompt: String::from_utf8_lossy(&prompt).into_owned(),
+        prompt: prompt.to_owned(),
         reply,
     });
     match answer.recv().ok().flatten() {
@@ -225,10 +269,9 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn round_trip_answer_and_cancel() {
-        let socket = listen(|req: Request| {
+        let vars = listen(|req: Request| {
             let answer = match req.prompt.as_str() {
                 "name?" => Some("octo".to_owned()),
                 "empty?" => Some(String::new()),
@@ -237,9 +280,24 @@ mod tests {
             req.answer(answer);
         })
         .unwrap();
-        assert_eq!(ask(&socket, "name?").unwrap(), Some("octo".into()));
-        assert_eq!(ask(&socket, "empty?").unwrap(), Some(String::new()));
-        assert_eq!(ask(&socket, "cancel?").unwrap(), None);
-        let _ = std::fs::remove_dir_all(socket.parent().unwrap());
+        let var = |name: &str| vars.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+        let (endpoint, token) = (var(SOCKET_ENV), var(TOKEN_ENV));
+        let token = token.to_str().unwrap();
+        assert_eq!(token.len(), 32);
+        assert_eq!(ask(&endpoint, token, "name?").unwrap(), Some("octo".into()));
+        assert_eq!(
+            ask(&endpoint, token, "empty?").unwrap(),
+            Some(String::new())
+        );
+        assert_eq!(ask(&endpoint, token, "cancel?").unwrap(), None);
+        // Without the token the window never sees the prompt, and the helper gets no answer.
+        assert_eq!(ask(&endpoint, "guess", "name?").unwrap(), None);
+        #[cfg(unix)]
+        let _ = std::fs::remove_dir_all(std::path::Path::new(&endpoint).parent().unwrap());
+    }
+
+    #[test]
+    fn tokens_differ() {
+        assert_ne!(new_token(), new_token());
     }
 }

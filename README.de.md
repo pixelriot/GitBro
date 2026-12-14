@@ -84,7 +84,7 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 Das Skript installiert `gitbro.exe` nach `%LOCALAPPDATA%\Programs\GitBro`, legt einen GitBro-Eintrag im Startmenü an und nimmt den Ordner in deinen Benutzer-`PATH` auf (mit `-NoPath` nicht). Erneut ausgeführt aktualisiert es GitBro, auch bei laufendem GitBro.
 
-GitBros eigener Anmeldedialog fehlt unter Windows noch; Logins laufen über den Git Credential Manager, den Git for Windows mitbringt.
+Logins laufen über den Git Credential Manager, den Git for Windows mitbringt. Was er oder ssh dann noch fragen (die Passphrase eines SSH-Schlüssels, den Host-Key eines neuen Servers), kommt wie unter Linux in GitBros eigenem Anmeldedialog.
 
 Nur ausprobieren: `cargo run --release -- /pfad/zum/repo`.
 
@@ -104,6 +104,7 @@ Nur ausprobieren: `cargo run --release -- /pfad/zum/repo`.
 - **Lesen** läuft über [libgit2](https://libgit2.org) (Crate `git2`), das hält Graph und Diffs auch bei großen Repos schnell.
 - **Schreiben** (Commit, Push, Stash, Checkout, Merge, …) ruft das echte `git` auf. SSH-Agent, Credential-Helper, Hooks und Filter wie Git LFS verhalten sich exakt wie im Terminal.
 - Git läuft nicht interaktiv: Es fragt nie im Terminal nach und öffnet nie einen Editor. Ein fehlendes Passwort wird zur Fehlermeldung statt zum Hänger.
+- Lehnt ein Server deinen SSH-Schlüssel ab, findet GitBro heraus, warum (welches ssh Git nutzt, ob ein Agent antwortet, welche Schlüssel angeboten wurden), und bietet **Fix SSH key…** an: einen der Schlüssel aus `~/.ssh` für das Repo wählen, seinen Public Key kopieren oder die Schlüssel-Einstellungen deines Hosts öffnen.
 
 ## Stand
 

@@ -38,11 +38,19 @@ pub(crate) struct Shot {
     born: f64,
 }
 
+/// A button on a toast.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ToastAction {
+    /// Opens the dialog that finds and sets the right SSH key.
+    FixSsh,
+}
+
 struct ToastMsg {
     id: u32,
     title: String,
     detail: Option<String>,
     ok: bool,
+    action: Option<ToastAction>,
     /// Poll clock at which it goes; NaN until the next poll stamps it.
     until: f64,
 }
@@ -93,13 +101,20 @@ impl Effects {
         });
     }
 
-    pub(crate) fn toast(&mut self, title: String, detail: Option<String>, ok: bool) {
+    pub(crate) fn toast(
+        &mut self,
+        title: String,
+        detail: Option<String>,
+        ok: bool,
+        action: Option<ToastAction>,
+    ) {
         let id = self.next_id();
         self.toasts.push(ToastMsg {
             id,
             title,
             detail,
             ok,
+            action,
             until: f64::NAN,
         });
         // Three at most.
@@ -110,6 +125,11 @@ impl Effects {
 
     fn dismiss(&mut self, id: u32) {
         self.toasts.retain(|t| t.id != id);
+    }
+
+    /// Drops the toasts whose button leads to `action`, e.g. once it was reached another way.
+    pub(crate) fn dismiss_action(&mut self, action: ToastAction) {
+        self.toasts.retain(|t| t.action != Some(action));
     }
 
     /// Notes which commits are new in `next` compared to `prev` of the same repository.
@@ -172,7 +192,13 @@ impl Effects {
         changed |= self.shots.len() != before;
         for toast in &mut self.toasts {
             if toast.until.is_nan() {
-                toast.until = time + if toast.ok { 4.0 } else { 8.0 };
+                // Long enough to read a failure, and longer still to reach its button.
+                toast.until = time
+                    + match (toast.ok, toast.action) {
+                        (true, _) => 4.0,
+                        (false, None) => 8.0,
+                        (false, Some(_)) => 15.0,
+                    };
             }
         }
         let before = self.toasts.len();
@@ -226,6 +252,14 @@ pub(crate) fn toasts(s: &GitBro, k: &Kit, t: Theme) -> Option<El> {
             .on_close(move |s: &mut GitBro| s.effects.dismiss(id));
         if let Some(detail) = &msg.detail {
             toast = toast.description(detail.clone());
+        }
+        match msg.action {
+            Some(ToastAction::FixSsh) => {
+                toast = toast.action(k, "Fix SSH key…", true, |s: &mut GitBro, _tx| {
+                    s.open_ssh_fix();
+                });
+            }
+            None => {}
         }
         list.push(toast.build(k));
     }

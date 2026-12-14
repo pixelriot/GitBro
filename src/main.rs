@@ -7,6 +7,7 @@ mod fx;
 mod git;
 mod graph;
 mod icons;
+mod ssh;
 mod theme;
 
 use anyhow::{Context as _, Result};
@@ -117,6 +118,27 @@ enum DetailData {
     Failed(String),
 }
 
+/// An SSH key the server turned down, and what GitBro found out about it.
+struct SshFix {
+    error: ssh::AuthError,
+    /// None until the diagnosis is back. Push and Pull bring theirs along.
+    report: Option<Rc<ssh::Report>>,
+    /// A diagnosis is running for the dialog.
+    diagnosing: bool,
+    /// The toolbar action that failed, to run again once the key is set.
+    retry: Option<OpKind>,
+    /// What the user did that failed, e.g. "Push failed", above the dialog's title.
+    failed: Option<String>,
+}
+
+/// The "Fix SSH key" dialog; `selected` is the highlighted key of the report.
+struct SshDialog {
+    selected: usize,
+}
+
+/// Runs before Push or Pull, e.g. to set the SSH key first. Its message leads the result.
+type Setup = Box<dyn FnOnce(&Path) -> Result<String> + Send>;
+
 /// The commit whose diff fills the main area.
 struct DetailView {
     oid: Oid,
@@ -165,8 +187,12 @@ enum Msg {
     Op {
         kind: OpKind,
         result: Result<String>,
+        /// Why the server turned the SSH key down, when that is how `result` failed.
+        ssh: Option<ssh::Report>,
         loaded: Result<Snapshot>,
     },
+    /// The diagnosis the SSH dialog asked for.
+    SshReport { path: PathBuf, report: ssh::Report },
     Init {
         created: Result<String>,
         loaded: Result<Snapshot>,
@@ -193,6 +219,9 @@ pub(crate) struct GitBro {
     tip: Option<String>,
     dialog: Option<DialogState>,
     login: Option<Login>,
+    /// Set while the status bar shows an SSH key failure; its "Fix SSH key…" opens `ssh_dialog`.
+    ssh_fix: Option<SshFix>,
+    ssh_dialog: Option<SshDialog>,
     about_open: bool,
     /// Prompts that arrived while `login` was open.
     login_queue: VecDeque<askpass::Request>,
@@ -258,6 +287,8 @@ fn init() -> GitBro {
         tip: None,
         dialog: None,
         login: None,
+        ssh_fix: None,
+        ssh_dialog: None,
         about_open: false,
         login_queue: VecDeque::new(),
         login_password: None,
@@ -342,6 +373,10 @@ impl GitBro {
     fn set_status(&mut self, status: Status) {
         self.status_open = false;
         self.status = status;
+        // The fix belongs to the failure on screen. An open dialog keeps it until it closes.
+        if self.ssh_dialog.is_none() {
+            self.ssh_fix = None;
+        }
     }
 
     fn fail(&mut self, message: impl Into<String>) {
@@ -513,10 +548,17 @@ impl GitBro {
         let waker = self.waker.clone();
         std::thread::spawn(move || {
             let result = op(&path);
+            // One more connection, so the toast can say right away what is wrong.
+            let ssh = result
+                .as_ref()
+                .err()
+                .and_then(|err| err.downcast_ref::<ssh::AuthError>())
+                .map(|auth| ssh::diagnose(&path, auth));
             let loaded = git::load(&path);
             let _ = tx.send(Msg::Op {
                 kind,
                 result,
+                ssh,
                 loaded,
             });
             if let Some(wake) = waker {
@@ -1092,6 +1134,111 @@ impl GitBro {
     fn head_name(&self) -> Option<&str> {
         self.snapshot.as_ref()?.head_branch.as_deref()
     }
+
+    /// Toolbar Pull: fetch, then fast-forward. `setup` runs first.
+    fn pull(&mut self, setup: Option<Setup>) {
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        self.run("Fetching…", OpKind::Pull, move |path| {
+            let note = setup.map(|f| f(path)).transpose()?;
+            let mut report = |step: &str| {
+                let _ = tx.send(Msg::Progress(step.to_owned()));
+                if let Some(wake) = waker.clone() {
+                    wake();
+                }
+            };
+            let out = git::sync_reporting(path, &mut report)?;
+            Ok(lead(note, out))
+        })
+    }
+
+    /// Toolbar Push. `setup` runs first.
+    fn push(&mut self, setup: Option<Setup>) {
+        self.run("Push…", OpKind::Push, move |path| {
+            let note = setup.map(|f| f(path)).transpose()?;
+            Ok(lead(note, git::push(path, false)?))
+        })
+    }
+
+    /// "Fix SSH key…": the dialog shows the diagnosis, running it first if needed.
+    fn open_ssh_fix(&mut self) {
+        let Some(path) = self.path() else { return };
+        let Some(fix) = &mut self.ssh_fix else { return };
+        if fix.report.is_none() && !fix.diagnosing {
+            fix.diagnosing = true;
+            let error = fix.error.clone();
+            let tx = self.tx.clone();
+            let waker = self.waker.clone();
+            std::thread::spawn(move || {
+                let report = ssh::diagnose(&path, &error);
+                let _ = tx.send(Msg::SshReport { path, report });
+                if let Some(wake) = waker {
+                    wake();
+                }
+            });
+        }
+        self.effects.dismiss_action(effects::ToastAction::FixSsh);
+        // The modal owns the keyboard while it is open.
+        self.commit.focused = false;
+        self.recent_open = false;
+        self.ssh_dialog = Some(SshDialog { selected: 0 });
+    }
+
+    fn close_ssh_fix(&mut self) {
+        self.ssh_dialog = None;
+    }
+
+    fn ssh_report(&self) -> Option<&Rc<ssh::Report>> {
+        self.ssh_fix.as_ref()?.report.as_ref()
+    }
+
+    fn step_ssh_key(&mut self, delta: isize) {
+        let n = self.ssh_report().map_or(0, |r| r.keys.len());
+        if let Some(dialog) = &mut self.ssh_dialog
+            && n > 0
+        {
+            dialog.selected = dialog.selected.saturating_add_signed(delta).min(n - 1);
+        }
+    }
+
+    /// Sets the repository's SSH key, or Windows' ssh, and runs the failed action again.
+    fn apply_ssh_fix(&mut self, windows_ssh: bool) {
+        if self.git_busy() {
+            return;
+        }
+        let Some(fix) = self.ssh_fix.take() else {
+            return;
+        };
+        let selected = self.ssh_dialog.take().map_or(0, |d| d.selected);
+        let setup: Setup = if windows_ssh {
+            Box::new(ssh::use_windows_ssh)
+        } else {
+            let Some(key) = fix
+                .report
+                .as_ref()
+                .and_then(|r| r.keys.get(selected))
+                .map(|k| k.private.clone())
+            else {
+                return;
+            };
+            Box::new(move |p: &Path| ssh::use_key(p, &key))
+        };
+        match fix.retry {
+            Some(OpKind::Pull) => self.pull(Some(setup)),
+            Some(OpKind::Push) => self.push(Some(setup)),
+            _ => self.run("Setting up SSH…", OpKind::Plain, move |p| {
+                Ok(format!("{} Try again.", setup(p)?))
+            }),
+        }
+    }
+}
+
+/// `out` under the note a setup step left, if any.
+fn lead(note: Option<String>, out: String) -> String {
+    match note {
+        Some(note) => format!("{note}\n{out}"),
+        None => out,
+    }
 }
 
 fn commit_edit(s: &mut GitBro) -> &mut TextEdit {
@@ -1179,6 +1326,18 @@ fn on_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
             _ => false,
         };
+    }
+    if s.ssh_dialog.is_some() {
+        match ev.key {
+            Key::Escape => s.close_ssh_fix(),
+            Key::Down => s.step_ssh_key(1),
+            Key::Up => s.step_ssh_key(-1),
+            Key::Enter if s.ssh_report().is_some_and(|r| !r.keys.is_empty()) => {
+                s.apply_ssh_fix(false)
+            }
+            _ => return false,
+        }
+        return true;
     }
     // Nothing to act on until the repository being opened is there.
     if s.loading.is_some() {
@@ -1341,7 +1500,25 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                         s.set_status(Status::Idle);
                     }
                 }
-                Err(err) => s.fail(format!("Could not check the remote.\n{err:#}")),
+                Err(err) => {
+                    let auth = err.downcast_ref::<ssh::AuthError>().cloned();
+                    // The same key failure is on screen already, perhaps with its diagnosis
+                    // from a push, or the dialog is busy with it.
+                    let shown = s.ssh_fix.as_ref().map(|fix| &fix.error.host);
+                    if auth.is_some()
+                        && (s.ssh_dialog.is_some() || shown == auth.as_ref().map(|a| &a.host))
+                    {
+                        return false;
+                    }
+                    s.fail(format!("Could not check the remote.\n{err:#}"));
+                    s.ssh_fix = auth.map(|error| SshFix {
+                        error,
+                        report: None,
+                        diagnosing: false,
+                        retry: None,
+                        failed: None,
+                    });
+                }
             }
             true
         }
@@ -1388,6 +1565,7 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
         Msg::Op {
             kind,
             result,
+            ssh,
             loaded,
         } => {
             let fx_mark = s.effects.busy_mark;
@@ -1412,17 +1590,49 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 s.reload_wip_detail();
             }
             let ok = result.is_ok();
-            s.set_status(match result {
+            let auth = result
+                .as_ref()
+                .err()
+                .and_then(|err| err.downcast_ref::<ssh::AuthError>())
+                .filter(|_| !cancelled)
+                .cloned();
+            s.set_status(match &result {
                 Ok(out) if out.is_empty() => Status::Done("Done".into()),
-                Ok(out) => Status::Done(out),
+                Ok(out) => Status::Done(out.clone()),
                 // git's own message would only say that no login was given.
                 Err(err) if cancelled => Status::Failed(if err.chain().count() > 1 {
                     format!("{err}: sign-in cancelled.")
                 } else {
                     "Sign-in cancelled.".into()
                 }),
-                Err(err) => Status::Failed(format!("{err:#}")),
+                Err(err) => Status::Failed(match (&auth, &ssh) {
+                    (Some(auth), Some(report)) => ssh_failure(err, auth, report),
+                    _ => format!("{err:#}"),
+                }),
             });
+            if let Some(error) = auth {
+                // The outer context names the action, e.g. "Committed, but the push failed".
+                let failed = result
+                    .as_ref()
+                    .err()
+                    .filter(|err| err.chain().count() > 1)
+                    .map(|err| err.to_string())
+                    .or_else(|| match kind {
+                        OpKind::Push => Some("Push failed".into()),
+                        OpKind::Pull => Some("Pull failed".into()),
+                        _ => None,
+                    });
+                s.ssh_fix = Some(SshFix {
+                    error,
+                    report: ssh.map(Rc::new),
+                    diagnosing: false,
+                    retry: matches!(kind, OpKind::Push | OpKind::Pull).then_some(kind),
+                    failed,
+                });
+                // The user just asked for this, so the way out comes up at once instead of
+                // waiting behind a button in the status bar.
+                s.open_ssh_fix();
+            }
             if ok && let OpKind::Commit { amend } = kind {
                 s.commit.clear();
                 s.amend = false;
@@ -1432,7 +1642,7 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 tx.instant();
                 // A rewritten commit that is already on the remote can only be replaced there.
                 s.run("Pushing…", OpKind::Plain, move |p| {
-                    git::push(p, amend).context("The commit was created, but the push failed")
+                    git::push(p, amend).context("Committed, but the push failed")
                 });
             }
             if ok && matches!(kind, OpKind::Push) {
@@ -1455,7 +1665,34 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
             s.ask_login(request);
             true
         }
+        Msg::SshReport { path, report } => {
+            if s.path().as_ref() != Some(&path) {
+                return false;
+            }
+            // A newer failure, on another host, took the place of the one diagnosed.
+            let Some(fix) = s
+                .ssh_fix
+                .as_mut()
+                .filter(|fix| fix.error.host_name() == report.host)
+            else {
+                return false;
+            };
+            fix.diagnosing = false;
+            fix.report = Some(Rc::new(report));
+            true
+        }
     }
+}
+
+/// The status line for an SSH key failure, with the diagnosis in place of the generic hint.
+fn ssh_failure(err: &anyhow::Error, auth: &ssh::AuthError, report: &ssh::Report) -> String {
+    let title = if err.chain().count() > 1 {
+        // The outer context, e.g. "Committed, but the push failed".
+        format!("{err}: {}", report.title)
+    } else {
+        report.title.clone()
+    };
+    git::explained(&title, &report.explanation, &auth.output)
 }
 
 /// Feedback for a finished operation on the button that started it, and a toast.
@@ -1468,15 +1705,59 @@ fn op_feedback(s: &mut GitBro, mark: Option<u32>, ok: bool) {
         (Some(m), false) => s.effects.shoot(m, ShotKind::Error),
         _ => {}
     }
+    // The SSH dialog says it all already, in front of everything.
+    if s.ssh_dialog.is_some() {
+        return;
+    }
     let (message, _) = status_text(s);
-    let mut lines = message.lines().map(str::trim).filter(|l| !l.is_empty());
-    let title = lines
-        .next()
-        .unwrap_or(if ok { "Done" } else { "Failed" })
-        .to_owned();
-    let rest: String = lines.take(3).collect::<Vec<_>>().join("\n");
-    s.effects
-        .toast(title, (!rest.is_empty()).then_some(rest), ok);
+    let (title, detail) = toast_text(&message, ok);
+    let action = s.ssh_fix.as_ref().map(|_| effects::ToastAction::FixSsh);
+    s.effects.toast(title, detail, ok, action);
+}
+
+/// Where a toast title gets cut off.
+const TOAST_TITLE_CHARS: usize = 34;
+
+/// A toast's title and text from a status message: its first line, and what follows up to
+/// the first empty line, which is where git's raw output starts. A first line too long for
+/// the title is split after its first sentence or before a "what failed: why"; failing
+/// that, a plain "Done" or "Failed" leads and the whole line goes below.
+fn toast_text(message: &str, ok: bool) -> (String, Option<String>) {
+    let mut lines = message.trim().lines().map(str::trim);
+    let first = lines.next().unwrap_or("");
+    let mut detail: Vec<&str> = lines.take_while(|l| !l.is_empty()).collect();
+    let fallback = if ok { "Done" } else { "Failed" };
+    let fits = |head: &str| head.chars().count() <= TOAST_TITLE_CHARS;
+    let title = if first.is_empty() {
+        fallback.to_owned()
+    } else if fits(first) {
+        first.to_owned()
+    } else {
+        let sentence = first
+            .split_once(". ")
+            .map(|(head, tail)| (format!("{head}."), tail));
+        // "fatal: …" names no failure; "Committed, but the push failed: …" does.
+        let cause = first
+            .split_once(": ")
+            .filter(|(head, _)| head.contains(' '))
+            .map(|(head, tail)| (head.to_owned(), tail));
+        match sentence
+            .filter(|(h, _)| fits(h))
+            .or(cause.filter(|(h, _)| fits(h)))
+        {
+            Some((head, tail)) => {
+                detail.insert(0, tail);
+                head
+            }
+            None => {
+                detail.insert(0, first);
+                fallback.to_owned()
+            }
+        }
+    };
+    detail.truncate(3);
+    let detail = detail.join("\n");
+    (title, (!detail.is_empty()).then_some(detail))
 }
 
 // ---------------------------------------------------------------------------
@@ -1522,6 +1803,9 @@ fn view(s: &GitBro, cx: &mut Cx<GitBro>) -> El {
     }
     if s.about_open {
         about_view(k, t, &mut layers);
+    }
+    if s.ssh_dialog.is_some() {
+        ssh_view(s, k, t, &mut layers);
     }
     if s.login.is_some() {
         login_view(s, k, t, &mut layers);
@@ -1826,25 +2110,11 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
         }));
     }
 
-    let mut pull = tool_button(k, t, &ic::PULL, "Pull", has_repo && !busy, |s| {
-        let tx = s.tx.clone();
-        let waker = s.waker.clone();
-        s.run("Fetching…", OpKind::Pull, move |path| {
-            let mut report = |step: &str| {
-                let _ = tx.send(Msg::Progress(step.to_owned()));
-                if let Some(wake) = waker.clone() {
-                    wake();
-                }
-            };
-            git::sync_reporting(path, &mut report)
-        })
-    });
+    let mut pull = tool_button(k, t, &ic::PULL, "Pull", has_repo && !busy, |s| s.pull(None));
     if behind > 0 {
         pull = pull.child(count_badge(k, "behind-count", "↓", behind, t.c(t.accent)));
     }
-    let mut push = tool_button(k, t, &ic::PUSH, "Push", has_repo && !busy, |s| {
-        s.run("Push…", OpKind::Push, move |p| git::push(p, false))
-    });
+    let mut push = tool_button(k, t, &ic::PUSH, "Push", has_repo && !busy, |s| s.push(None));
     if ahead > 0 {
         push = push.child(count_badge(k, "ahead-count", "↑", ahead, t.c(t.yellow)));
     }
@@ -4053,6 +4323,215 @@ fn login_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
     );
 }
 
+/// "Fix SSH key…": why the server turned the key down, the key pairs in `~/.ssh` to pick
+/// from, and the buttons to copy a public key, open the host's key settings, or use a key.
+fn ssh_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
+    let Some(dialog) = &s.ssh_dialog else { return };
+    let Some(fix) = &s.ssh_fix else { return };
+    let busy = s.git_busy();
+    let note = |value: String| text(value).font(k.ty.ui).color(t.c(t.subtext)).wrap();
+    let small = |value: String| text(value).font(xs(k)).color(t.c(t.subtext)).wrap();
+
+    let mut card = col()
+        .key("ssh-card")
+        .w_full()
+        .max_w(520.0)
+        .padding(16.0)
+        .gap(12.0)
+        .fill(t.c(t.surface))
+        .border(1.0, t.c(t.selected))
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
+        .on_press(|_: &mut GitBro| {});
+    let cancel = tool_button(k, t, &ic::X, "Cancel", true, |s| s.close_ssh_fix())
+        .h(30.0)
+        .border(1.0, t.c(t.border));
+    let mut buttons = row().justify_end().gap(8.0).w_full().items_center();
+
+    if let Some(failed) = &fix.failed {
+        card = card.child(
+            row()
+                .gap(6.0)
+                .items_center()
+                .child(icon(&ic::WARNING, 14.0).color(t.c(t.red)))
+                .child(text(failed.clone()).font(xs(k)).color(t.c(t.red))),
+        );
+    }
+    match &fix.report {
+        None => {
+            card = card
+                .child(
+                    text(fix.error.title())
+                        .font(bold(k.ty.ui))
+                        .color(t.c(t.text)),
+                )
+                .child(note(format!(
+                    "Checking how ssh signs in to {}…",
+                    fix.error.host_name()
+                )));
+            buttons = buttons.child(cancel);
+        }
+        Some(report) => {
+            card = card
+                .child(
+                    text(report.title.clone())
+                        .font(bold(k.ty.ui))
+                        .color(t.c(t.text)),
+                )
+                .child(note(report.explanation.clone()));
+            if !report.keys.is_empty() {
+                let rows: Vec<El> = report
+                    .keys
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, key)| ssh_key_row(k, t, ix, key, ix == dialog.selected))
+                    .collect();
+                card = card.child(
+                    col()
+                        .key("ssh-keys")
+                        .w_full()
+                        .max_h(260.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .border(1.0, t.c(t.border))
+                        .children(rows),
+                );
+            }
+            let selected = report.keys.get(dialog.selected);
+            let usage = selected.map(|_| {
+                let retry = match fix.retry {
+                    Some(OpKind::Push) => ", then pushes again",
+                    Some(OpKind::Pull) => ", then pulls again",
+                    _ => "",
+                };
+                let replaces = match &report.configured {
+                    Some(command) => {
+                        format!(" It replaces the ssh command set there now: {command}")
+                    }
+                    None => String::new(),
+                };
+                small(format!(
+                    "“Use this key” sets the key for this repository only \
+                     (core.sshCommand){retry}.{replaces}"
+                ))
+            });
+
+            // The key's own actions sit under the list; the dialog's buttons get a row of
+            // their own, so neither crowds the other.
+            let mut actions = row().gap(4.0).w_full().items_center();
+            if let Some(url) = report.keys_url {
+                actions = actions.child(tool_button_tx(
+                    k,
+                    t,
+                    &ic::CLOUD,
+                    format!("Keys on {}", report.host),
+                    true,
+                    move |_, tx| {
+                        let _ = tx.open_url(url);
+                    },
+                ));
+            }
+            if let Some(key) = selected {
+                let public = key.public.clone();
+                let name = key.name.clone();
+                actions = actions.child(tool_button_tx(
+                    k,
+                    t,
+                    &ic::COPY,
+                    "Copy public key",
+                    true,
+                    move |s, tx| {
+                        tx.copy(public.clone());
+                        s.effects.toast(
+                            "Public key copied".into(),
+                            Some(format!("{name}.pub, ready to paste into your account.")),
+                            true,
+                            None,
+                        );
+                    },
+                ));
+            }
+            card = card.child(actions).children(usage);
+            buttons = buttons.child(cancel);
+            if report.windows_agent_keys > 0 {
+                let mut use_windows =
+                    primary_button(k, t, &ic::KEY, "Use Windows' ssh", !busy, t.c(t.accent));
+                if !busy {
+                    use_windows = use_windows.on_press(|s: &mut GitBro| s.apply_ssh_fix(true));
+                }
+                buttons = buttons.child(use_windows);
+            }
+            if selected.is_some() {
+                let mut use_key =
+                    primary_button(k, t, &ic::KEY, "Use this key", !busy, t.c(t.accent));
+                if !busy {
+                    use_key = use_key
+                        .default_button()
+                        .on_press(|s: &mut GitBro| s.apply_ssh_fix(false));
+                }
+                buttons = buttons.child(use_key);
+            }
+        }
+    }
+    card = card.child(buttons);
+
+    layers.push(
+        el().key("ssh-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .padding(16.0)
+            .center()
+            .frosted()
+            .on_press(|s: &mut GitBro| s.close_ssh_fix())
+            .modal(false, |s: &mut GitBro| s.close_ssh_fix())
+            .child(card),
+    );
+}
+
+/// One key pair in the SSH dialog: its file, type and comment, and whether ssh tried it.
+fn ssh_key_row(k: &Kit, t: Theme, ix: usize, key: &ssh::KeyPair, selected: bool) -> El {
+    let mut info = key.kind.clone();
+    if !key.comment.is_empty() {
+        info = format!("{info} · {}", key.comment);
+    }
+    let mut head = row().gap(8.0).items_center().child(
+        text(key.name.clone())
+            .font(bold(k.ty.ui))
+            .color(t.c(t.text)),
+    );
+    if key.rejected {
+        head = head.child(text("offered, rejected").font(tiny(k)).color(t.c(t.red)));
+    }
+    let entry = col()
+        .key(format!("ssh-key-{ix}"))
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(2.0)
+        .role("option")
+        .label(key.name.clone())
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut GitBro| {
+            if let Some(dialog) = &mut s.ssh_dialog {
+                dialog.selected = ix;
+            }
+        })
+        .child(head)
+        .child(
+            text(info)
+                .font(xs(k))
+                .color(t.c(t.subtext))
+                .truncate()
+                .w_full(),
+        );
+    if selected {
+        entry.fill(t.c(t.selected))
+    } else {
+        entry.hover(t.c(t.selected).alpha(0.5))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Status bar
 // ---------------------------------------------------------------------------
@@ -4069,6 +4548,24 @@ fn status_text(s: &GitBro) -> (String, Color) {
     }
 }
 
+/// Opens the SSH dialog. Its own press keeps the status bar from folding in or out.
+fn ssh_fix_button(k: &Kit, t: Theme) -> El {
+    row()
+        .key("ssh-fix")
+        .h(20.0)
+        .px(8.0)
+        .gap(4.0)
+        .items_center()
+        .role("button")
+        .label("Fix SSH key…")
+        .cursor(Cursor::Pointer)
+        .border(1.0, t.c(t.border))
+        .hover(t.c(t.selected))
+        .on_press(|s: &mut GitBro| s.open_ssh_fix())
+        .child(icon(&ic::KEY, 12.0).color(t.c(t.accent)))
+        .child(text("Fix SSH key…").font(xs(k)).color(t.c(t.text)))
+}
+
 fn status_bar(s: &GitBro, k: &Kit, t: Theme) -> El {
     let (value, color) = status_text(s);
     let first = value
@@ -4080,6 +4577,7 @@ fn status_bar(s: &GitBro, k: &Kit, t: Theme) -> El {
     let has_more = matches!(s.status, Status::Done(_) | Status::Failed(_))
         && (value.trim().lines().count() > 1 || value.chars().count() > 100);
     let open = has_more && s.status_open;
+    let fixable = s.ssh_fix.is_some() && matches!(s.status, Status::Failed(_));
 
     let bar = if open {
         col()
@@ -4106,6 +4604,7 @@ fn status_bar(s: &GitBro, k: &Kit, t: Theme) -> El {
                             .grow(1.0)
                             .min_w(0.0),
                     )
+                    .children(fixable.then(|| ssh_fix_button(k, t)))
                     .child(text("Details ▾").font(xs(k)).color(t.c(t.subtext))),
             )
     } else {
@@ -4124,6 +4623,9 @@ fn status_bar(s: &GitBro, k: &Kit, t: Theme) -> El {
                     .min_w(0.0)
                     .truncate(),
             );
+        if fixable {
+            bar = bar.child(ssh_fix_button(k, t));
+        }
         if has_more {
             bar = bar
                 .cursor(Cursor::Pointer)
@@ -4224,4 +4726,49 @@ fn main() {
     .on_focus(on_focus)
     .compositor(fx::Gfx::default())
     .run();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn toasts_stop_before_git_output() {
+        let message = git::explained(
+            "No SSH key for github.com",
+            "ssh had no key to offer.",
+            "git@github.com: Permission denied (publickey).\nfatal: Could not read",
+        );
+        let (title, detail) = toast_text(&message, false);
+        assert_eq!(title, "No SSH key for github.com");
+        assert_eq!(detail.as_deref(), Some("ssh had no key to offer."));
+    }
+
+    #[test]
+    fn long_first_lines_split_where_they_can() {
+        let (title, detail) = toast_text(
+            "Committed, but the push failed: No SSH key for github.com\nWhy.",
+            false,
+        );
+        assert_eq!(title, "Committed, but the push failed");
+        assert_eq!(detail.as_deref(), Some("No SSH key for github.com\nWhy."));
+
+        let (title, detail) = toast_text("Up to date. 3 local commits are not pushed yet.", true);
+        assert_eq!(title, "Up to date.");
+        assert_eq!(
+            detail.as_deref(),
+            Some("3 local commits are not pushed yet.")
+        );
+
+        // "fatal" names no failure, so the line goes below a plain title.
+        let raw = "fatal: unable to access 'https://example.org/a.git/': timeout";
+        let (title, detail) = toast_text(raw, false);
+        assert_eq!(title, "Failed");
+        assert_eq!(detail.as_deref(), Some(raw));
+
+        assert_eq!(
+            toast_text("Pushed to origin.", true),
+            ("Pushed to origin.".into(), None)
+        );
+    }
 }

@@ -4,6 +4,7 @@ use git2::{
     StatusOptions,
 };
 use std::{
+    ffi::OsString,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::OnceLock,
@@ -522,25 +523,24 @@ fn load_wip(repo: &Repository) -> Result<CommitDetail> {
     })
 }
 
-/// GitBro's own binary and the socket of its sign-in dialog; see `askpass`.
+/// GitBro's own binary and the environment that leads to its sign-in dialog; see `askpass`.
 struct Askpass {
     exe: PathBuf,
-    socket: PathBuf,
+    vars: Vec<(&'static str, OsString)>,
 }
 
 static ASKPASS: OnceLock<Askpass> = OnceLock::new();
 
-/// Routes the login prompts of every later git and ssh run to the window behind `socket`.
-pub fn use_askpass(socket: PathBuf) -> Result<()> {
+/// Routes the login prompts of every later git and ssh run to the window `vars` lead to.
+pub fn use_askpass(vars: Vec<(&'static str, OsString)>) -> Result<()> {
     let exe = std::env::current_exe().context("could not find the GitBro binary")?;
-    let _ = ASKPASS.set(Askpass { exe, socket });
+    let _ = ASKPASS.set(Askpass { exe, vars });
     Ok(())
 }
 
-/// Runs `git` in `path` and returns its combined output. Never prompts on the terminal
-/// or opens an editor, so a missing credential fails instead of hanging. Logins are asked
-/// for in GitBro's own dialog once `use_askpass` has run.
-fn run(path: &Path, args: &[&str]) -> Result<String> {
+/// `git` in `path` that never prompts on the terminal or opens an editor, so a missing
+/// credential fails instead of hanging.
+pub(crate) fn command(path: &Path, args: &[&str]) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
         .arg(path)
@@ -555,12 +555,19 @@ fn run(path: &Path, args: &[&str]) -> Result<String> {
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+    cmd
+}
+
+/// Runs `git` in `path` and returns its combined output. Logins are asked for in GitBro's
+/// own dialog once `use_askpass` has run.
+pub(crate) fn run(path: &Path, args: &[&str]) -> Result<String> {
+    let mut cmd = command(path, args);
     if let Some(askpass) = ASKPASS.get() {
         cmd.env("GIT_ASKPASS", &askpass.exe)
             .env("SSH_ASKPASS", &askpass.exe)
             // Without a display check or a terminal fallback: ssh always asks through GitBro.
             .env("SSH_ASKPASS_REQUIRE", "force")
-            .env(crate::askpass::SOCKET_ENV, &askpass.socket);
+            .envs(askpass.vars.iter().map(|(name, value)| (name, value)));
     }
     let out = cmd.output().context("could not start git")?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -574,20 +581,31 @@ fn run(path: &Path, args: &[&str]) -> Result<String> {
         if text.is_empty() {
             bail!("git {name} failed");
         }
+        // The UI offers to fix this one, so it stays recognizable as what it is.
+        if let Some(err) = crate::ssh::AuthError::parse(&text) {
+            return Err(err.into());
+        }
         match explain_auth_failure(&text) {
-            // The status bar shows the first line; git's own output stays below it.
-            Some(hint) => bail!("{hint}\n\n{text}"),
+            Some((title, hint)) => bail!("{}", explained(&title, &hint, &text)),
             None => bail!("{text}"),
         }
     }
     Ok(text)
 }
 
-/// Turns git's terse sign-in failures into a sentence that says what is wrong and what to do.
+/// A failure GitBro can explain: a short title for the toast and the status bar, a sentence
+/// on what to do under it, then git's own output after an empty line. The toast stops at
+/// that empty line; the status bar's details show everything.
+pub(crate) fn explained(title: &str, hint: &str, output: &str) -> String {
+    format!("{title}\n{hint}\n\n{output}")
+}
+
+/// Turns git's terse sign-in failures into a title that says what is wrong and a sentence
+/// that says what to do. SSH keys the server turned down are `ssh::AuthError`'s business.
 ///
 /// Without a credential helper and with the sign-in dialog unavailable, git fails with
 /// messages like "terminal prompts disabled" that read like a GitBro bug.
-fn explain_auth_failure(output: &str) -> Option<String> {
+fn explain_auth_failure(output: &str) -> Option<(String, String)> {
     // git quotes the remote URL, e.g. "for 'https://github.com'"; keep just the host.
     let host = output
         .split('\'')
@@ -610,32 +628,30 @@ fn explain_auth_failure(output: &str) -> Option<String> {
     let has = |needle: &str| output.contains(needle);
 
     if has("could not read Username") || has("could not read Password") {
-        return Some(format!(
-            "Not signed in to {host}: no saved login was found. \
-             Sign in when GitBro asks, or set up a Git credential helper.{gh_tip}"
+        return Some((
+            format!("Not signed in to {host}"),
+            format!(
+                "No saved login was found. Sign in when GitBro asks, or set up a Git \
+                 credential helper.{gh_tip}"
+            ),
         ));
     }
     if has("Authentication failed")
         || has("Invalid username or password")
         || has("HTTP Basic: Access denied")
     {
-        return Some(format!(
-            "{host} rejected the saved login; it may have expired. Sign in again.{gh_tip}"
+        return Some((
+            format!("{host} rejected the saved login"),
+            format!("It may have expired. Sign in again.{gh_tip}"),
         ));
     }
-    if has("Permission denied (publickey") {
-        return Some(
-            "The server rejected your SSH key. Check that the key is loaded (`ssh-add -l`) \
-             and added to your account."
-                .into(),
-        );
-    }
     if has("Host key verification failed") {
-        return Some(
-            "The server's SSH host key is not trusted yet. Connect once from a terminal \
-             (e.g. `ssh -T git@github.com`) and accept it."
+        return Some((
+            "The server's SSH host key is not trusted".into(),
+            "Its key is unknown or has changed since you last connected. If you expect a new \
+             key, connect once from a terminal (e.g. `ssh -T git@github.com`) and check it."
                 .into(),
-        );
+        ));
     }
     None
 }
@@ -1049,23 +1065,29 @@ mod tests {
 
     #[test]
     fn auth_failures_get_a_readable_hint() {
-        let missing = explain_auth_failure(
+        let (title, hint) = explain_auth_failure(
             "fatal: could not read Username for 'https://github.com': terminal prompts disabled",
         )
         .unwrap();
-        assert!(missing.starts_with("Not signed in to github.com"));
-        assert!(missing.contains("gh auth login"));
+        assert_eq!(title, "Not signed in to github.com");
+        assert!(hint.contains("gh auth login"));
 
-        let rejected = explain_auth_failure(
+        let (title, hint) = explain_auth_failure(
             "remote: Invalid username or password.\n\
              fatal: Authentication failed for 'https://user@gitlab.example.com/a/b.git/'",
         )
         .unwrap();
-        assert!(rejected.starts_with("gitlab.example.com rejected"));
-        assert!(!rejected.contains("gh auth"));
+        assert_eq!(title, "gitlab.example.com rejected the saved login");
+        assert!(!hint.contains("gh auth"));
 
-        assert!(explain_auth_failure("git@github.com: Permission denied (publickey).").is_some());
+        assert!(explain_auth_failure("Host key verification failed.").is_some());
         assert!(explain_auth_failure("fatal: not a git repository").is_none());
+    }
+
+    #[test]
+    fn explained_failures_put_the_hint_before_an_empty_line() {
+        let text = explained("Title", "What to do.", "fatal: raw");
+        assert_eq!(text, "Title\nWhat to do.\n\nfatal: raw");
     }
 
     #[test]
