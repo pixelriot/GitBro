@@ -264,6 +264,8 @@ pub(crate) struct GitBro {
     history_version: u64,
     /// Button feedback, the HEAD glow, toasts and fresh commits.
     pub(crate) effects: effects::Effects,
+    /// The extra FX candidates toggled with Ctrl+Shift+F, so they can be compared to the plain UI.
+    fx_demo: bool,
 }
 
 fn init() -> GitBro {
@@ -313,6 +315,7 @@ fn init() -> GitBro {
         diff_epoch: 0,
         history_version: 0,
         effects: effects::Effects::default(),
+        fx_demo: true,
     }
 }
 
@@ -347,6 +350,31 @@ impl GitBro {
 
     pub(crate) fn busy_for_fx(&self) -> bool {
         self.busy()
+    }
+
+    pub(crate) fn fx_demo(&self) -> bool {
+        self.fx_demo
+    }
+
+    pub(crate) fn branch_busy_for_fx(&self) -> bool {
+        matches!(self.watch, RemoteWatch::Checking | RemoteWatch::Pulling)
+    }
+
+    fn toggle_fx_demo(&mut self) {
+        self.fx_demo = !self.fx_demo;
+        let (title, detail) = if self.fx_demo {
+            (
+                "FX demo on",
+                "Press Ctrl+Shift+F to compare with the plain UI.",
+            )
+        } else {
+            (
+                "FX demo off",
+                "Press Ctrl+Shift+F to bring the demo effects back.",
+            )
+        };
+        self.effects
+            .toast(title.into(), Some(detail.into()), true, None);
     }
 
     /// The HEAD node glows and sprays sparks. One in flight starts over.
@@ -1262,6 +1290,10 @@ fn commit_field_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.open_repo(tx);
         return true;
     }
+    if ev.is_command('f') && ev.mods.shift {
+        s.toggle_fx_demo();
+        return true;
+    }
     // A multi-line commit message: Return starts the next line, Ctrl/Cmd+Enter submits.
     if ev.key == Key::Enter {
         if ev.mods.cmd || ev.mods.ctrl {
@@ -1349,6 +1381,10 @@ fn on_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if ev.is_command('o') {
         s.open_repo(tx);
+        return true;
+    }
+    if ev.is_command('f') && ev.mods.shift {
+        s.toggle_fx_demo();
         return true;
     }
     let plain = !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt && !ev.mods.shift;
@@ -2092,6 +2128,7 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
                 .child(text("·").font(k.ty.ui).color(t.c(t.subtext)))
                 .child(text(note).font(k.ty.ui).color(t.c(t.accent)));
         }
+        chip = chip.child(effects::slot(effects::MARK_BRANCH));
         cols.push(chip);
     }
     cols.push(el().grow(1.0));
@@ -2120,6 +2157,12 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
     }
     pull = pull.child(effects::slot(effects::MARK_PULL));
     push = push.child(effects::slot(effects::MARK_PUSH));
+    if has_repo && !busy && behind > 0 {
+        pull = pull.child(effects::slot(effects::MARK_PULL_READY));
+    }
+    if has_repo && !busy && ahead > 0 {
+        push = push.child(effects::slot(effects::MARK_PUSH_READY));
+    }
     cols.push(pull);
     cols.push(push);
 
@@ -2770,6 +2813,7 @@ fn history_row(
                 .center()
                 .border(1.0, t.c(t.yellow))
                 .child(text("WIP").font(tiny(k)).color(t.c(t.yellow)))
+                .child(effects::slot(effects::MARK_WIP))
         }))
         .children(refs)
         .child(
@@ -2855,6 +2899,17 @@ fn history_row(
                 .size(20.0, 20.0)
                 .effect(effects::MARK_HEAD)
                 .effect_bleed(48.0)
+                .inert()
+                .transition(Transition::none())
+        }))
+        .children(selected.then(|| {
+            let x = GRAPH_PAD + LANE_W * graph_row.lane as f32 + LANE_W / 2.0;
+            el().key("selected-fx")
+                .absolute(x - 10.0, ROW_H / 2.0 - 10.0)
+                .size(20.0, 20.0)
+                .effect(effects::MARK_SELECTED)
+                .effect_data([graph_row.color as f32, 0.0, 0.0, 0.0])
+                .effect_bleed(36.0)
                 .inert()
                 .transition(Transition::none())
         }))
@@ -3341,7 +3396,15 @@ fn commit_panel(s: &GitBro, k: &Kit, t: Theme, d: &Rc<CommitDetail>) -> El {
         if has_message && !busy {
             button = button.on_press(|s: &mut GitBro| s.do_commit());
         }
-        button.child(effects::slot(effects::MARK_COMMIT))
+        button = button.child(effects::slot(effects::MARK_COMMIT));
+        if has_message && !busy {
+            button = button.child(effects::slot(if rewrites_remote {
+                effects::MARK_WARN
+            } else {
+                effects::MARK_COMMIT_READY
+            }));
+        }
+        button
     });
     content = content.child(
         row()
@@ -3992,7 +4055,11 @@ fn dialog_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
         .border(1.0, t.c(t.selected))
         .shadow(8.0, 24.0, Color::BLACK.alpha(0.35))
         // Presses on the card itself must not reach the backdrop behind it.
-        .on_press(|_: &mut GitBro| {})
+        .on_press(|_: &mut GitBro| {});
+    if s.fx_demo {
+        card = card.child(effects::glass_slot(effects::MARK_DIALOG));
+    }
+    card = card
         .child(text(title).font(bold(k.ty.ui)).color(t.c(t.text)))
         .child(text(note).font(k.ty.ui).color(t.c(t.subtext)).wrap());
     if let Some(input) = &dialog.input {
@@ -4165,7 +4232,8 @@ fn loading_view(path: &Path, k: &Kit, t: Theme, layers: &mut Vec<El>) {
                 .font(xs(k))
                 .color(t.c(t.subtext))
                 .truncate(),
-        );
+        )
+        .child(effects::slot(effects::MARK_LOADING));
     layers.push(
         el().key("loading-layer")
             .absolute(0.0, 0.0)

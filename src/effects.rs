@@ -16,6 +16,22 @@ pub(crate) const MARK_PUSH: u32 = 2;
 pub(crate) const MARK_PULL: u32 = 3;
 pub(crate) const MARK_HEAD: u32 = 4;
 pub(crate) const MARK_COMMIT: u32 = 5;
+/// Demo effects (Ctrl+Shift+F toggles them in `fx.rs`).
+pub(crate) const MARK_WIP: u32 = 6;
+pub(crate) const MARK_SELECTED: u32 = 7;
+pub(crate) const MARK_BRANCH: u32 = 8;
+pub(crate) const MARK_LOADING: u32 = 9;
+pub(crate) const MARK_COMMIT_READY: u32 = 10;
+pub(crate) const MARK_PUSH_READY: u32 = 11;
+pub(crate) const MARK_PULL_READY: u32 = 12;
+pub(crate) const MARK_WARN: u32 = 13;
+pub(crate) const MARK_DIALOG: u32 = 14;
+const MARK_TOAST_BASE: u32 = 100;
+
+/// One mark per toast, so its shot cannot land on the next toast.
+pub(crate) fn toast_mark(id: u32) -> u32 {
+    MARK_TOAST_BASE + id
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ShotKind {
@@ -27,6 +43,10 @@ pub(crate) enum ShotKind {
     Error,
     /// The HEAD node glows and sprays sparks after a commit or push.
     HeadGlow,
+    /// A success toast's check icon pops with sparks.
+    ToastOk,
+    /// A failure toast's warning icon glows red and cools down.
+    ToastErr,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,6 +129,14 @@ impl Effects {
         action: Option<ToastAction>,
     ) {
         let id = self.next_id();
+        self.shoot(
+            toast_mark(id),
+            if ok {
+                ShotKind::ToastOk
+            } else {
+                ShotKind::ToastErr
+            },
+        );
         self.toasts.push(ToastMsg {
             id,
             title,
@@ -223,6 +251,11 @@ pub(crate) fn slot(mark: u32) -> El {
         .transition(rune::Transition::none())
 }
 
+/// Like `slot`, but asks Rune for a backdrop copy before drawing (glass/lens effects).
+pub(crate) fn glass_slot(mark: u32) -> El {
+    slot(mark).effect_backdrop(true)
+}
+
 pub(crate) trait Frosted {
     /// The dimmed, frosted layer behind a modal card.
     fn frosted(self) -> El;
@@ -247,8 +280,12 @@ pub(crate) fn toasts(s: &GitBro, k: &Kit, t: Theme) -> Option<El> {
         } else {
             (&crate::icons::WARNING, t.c(t.red))
         };
+        let lead = el()
+            .size(16.0, 16.0)
+            .child(rune::icon(glyph, 16.0).color(color))
+            .child(slot(toast_mark(id)));
         let mut toast = Toast::new(format!("toast-{id}"), msg.title.clone())
-            .lead(rune::icon(glyph, 16.0).color(color))
+            .lead(lead)
             .on_close(move |s: &mut GitBro| s.effects.dismiss(id));
         if let Some(detail) = &msg.detail {
             toast = toast.description(detail.clone());
