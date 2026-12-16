@@ -17,8 +17,8 @@ use rune_fx::{
 
 use crate::GitBro;
 use crate::effects::{
-    MARK_BRANCH, MARK_COMMIT_READY, MARK_DIALOG, MARK_HEAD, MARK_LOADING, MARK_PULL_READY,
-    MARK_PUSH_READY, MARK_SELECTED, MARK_WARN, MARK_WIP, ShotKind,
+    MARK_BRANCH, MARK_COMMIT_READY, MARK_DIALOG, MARK_LOADING, MARK_PULL_READY, MARK_PUSH_READY,
+    MARK_WARN, ShotKind,
 };
 
 pub(crate) const FIELD: u32 = 1;
@@ -45,7 +45,6 @@ struct Slot {
     clip: [f32; 4],
     fade: [u32; 4],
     mark: u32,
-    data: [f32; 4],
 }
 
 impl Compositor<GitBro> for Gfx {
@@ -144,7 +143,6 @@ fn slots_of(f: &Frame<'_, GitBro>) -> Vec<Slot> {
             clip: i.clip,
             fade: i.fade,
             mark: f.rt.marks.get(n).copied().unwrap_or(0),
-            data: i.uv,
         })
         .collect()
 }
@@ -155,7 +153,6 @@ fn life(kind: ShotKind) -> f32 {
         ShotKind::Ripple => 0.9,
         ShotKind::Sparkles => sparkles(0, 0.0).burst_life() + 0.1,
         ShotKind::Error => 2.4,
-        ShotKind::HeadGlow => 2.8,
         ShotKind::ToastOk => toast_sparkles(0, 0.0).burst_life() + 0.1,
         ShotKind::ToastErr => 2.2,
     }
@@ -248,36 +245,6 @@ fn layers_of(
                 .over()
                 .at(t));
             }
-        }
-        if demo && slot.mark == MARK_WIP {
-            add(Fx::glow(GlowParams {
-                style: GlowStyle::Soft,
-                color: rgb(theme.yellow),
-                core: rgb(mix(theme.yellow, 0xffffff, 0.35)),
-                radius: 9.0,
-                intensity: 0.42,
-                breathe: 0.35,
-                breathe_period: 2.6,
-                ..Default::default()
-            })
-            .on(rect)
-            .at(t));
-        }
-        if demo && slot.mark == MARK_SELECTED {
-            let lane = (slot.data[0].round().max(0.0) as usize) % theme.lanes.len();
-            let color = theme.lanes[lane];
-            let node = Shape::circle(x + w * 0.5, y + h * 0.5, w.min(h) * 0.18);
-            add(Fx::glow(GlowParams {
-                style: GlowStyle::Soft,
-                color: rgb(color),
-                core: rgb(mix(color, 0xffffff, 0.4)),
-                radius: 10.0,
-                intensity: 0.55,
-                occlusion: 0.08,
-                ..Default::default()
-            })
-            .on(node)
-            .at(t));
         }
         if demo && slot.mark == MARK_BRANCH && state.branch_busy_for_fx() {
             add(Fx::shimmer(ShimmerParams {
@@ -420,26 +387,6 @@ fn layers_of(
                     ..Default::default()
                 })
                 .on(rect),
-                ShotKind::HeadGlow => {
-                    debug_assert_eq!(slot.mark, MARK_HEAD);
-                    let r = w.min(h) * 0.5;
-                    let node = Shape::circle(x + w * 0.5, y + h * 0.5, r * 0.4);
-                    // Two layers: a neon halo that cools, and a spray of sparks.
-                    add(Fx::sparkles(sparkles(mix(theme.accent, 0xffffff, 0.5), t0))
-                        .on(node)
-                        .seed(shot.id)
-                        .at(t));
-                    Fx::glow(GlowParams {
-                        style: GlowStyle::Neon,
-                        color: rgb(theme.accent),
-                        core: rgb(0xffffff),
-                        radius: 18.0,
-                        intensity: 1.6,
-                        heat: heat(age, 0.12, 0.9),
-                        ..Default::default()
-                    })
-                    .on(node)
-                }
                 ShotKind::ToastOk => {
                     Fx::sparkles(toast_sparkles(mix(theme.green, 0xffffff, 0.45), t0))
                         .on(rect)

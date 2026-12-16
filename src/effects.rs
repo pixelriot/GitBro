@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use git2::Oid;
-use rune::{Color, El, Tx, col, el};
+use rune::{Color, El, LoopSpec, Tx, col, el};
 use rune_kit::{Kit, Toast};
 
 use crate::GitBro;
@@ -14,11 +14,8 @@ use crate::theme::Theme;
 /// Effect slot marks. `fx::FIELD` (1) is the welcome background.
 pub(crate) const MARK_PUSH: u32 = 2;
 pub(crate) const MARK_PULL: u32 = 3;
-pub(crate) const MARK_HEAD: u32 = 4;
 pub(crate) const MARK_COMMIT: u32 = 5;
 /// Demo effects (Ctrl+Shift+F toggles them in `fx.rs`).
-pub(crate) const MARK_WIP: u32 = 6;
-pub(crate) const MARK_SELECTED: u32 = 7;
 pub(crate) const MARK_BRANCH: u32 = 8;
 pub(crate) const MARK_LOADING: u32 = 9;
 pub(crate) const MARK_COMMIT_READY: u32 = 10;
@@ -41,8 +38,6 @@ pub(crate) enum ShotKind {
     Sparkles,
     /// A button whose operation failed glows red and cools down.
     Error,
-    /// The HEAD node glows and sprays sparks after a commit or push.
-    HeadGlow,
     /// A success toast's check icon pops with sparks.
     ToastOk,
     /// A failure toast's warning icon glows red and cools down.
@@ -69,6 +64,8 @@ struct ToastMsg {
     id: u32,
     title: String,
     detail: Option<String>,
+    /// Complete message, when the toast only shows a shortened version of it.
+    full: Option<String>,
     ok: bool,
     action: Option<ToastAction>,
     /// Poll clock at which it goes; NaN until the next poll stamps it.
@@ -125,6 +122,7 @@ impl Effects {
         &mut self,
         title: String,
         detail: Option<String>,
+        full: Option<String>,
         ok: bool,
         action: Option<ToastAction>,
     ) {
@@ -141,6 +139,7 @@ impl Effects {
             id,
             title,
             detail,
+            full,
             ok,
             action,
             until: f64::NAN,
@@ -220,12 +219,13 @@ impl Effects {
         changed |= self.shots.len() != before;
         for toast in &mut self.toasts {
             if toast.until.is_nan() {
-                // Long enough to read a failure, and longer still to reach its button.
+                // Long enough to read a failure, and longer still to reach its buttons.
+                let actionable = toast.action.is_some() || toast.full.is_some();
                 toast.until = time
-                    + match (toast.ok, toast.action) {
+                    + match (toast.ok, actionable) {
                         (true, _) => 4.0,
-                        (false, None) => 8.0,
-                        (false, Some(_)) => 15.0,
+                        (false, false) => 8.0,
+                        (false, true) => 15.0,
                     };
             }
         }
@@ -267,12 +267,26 @@ impl Frosted for El {
     }
 }
 
-/// Results of git operations, stacked bottom right.
+/// Results of git operations and the running operation, stacked bottom right.
 pub(crate) fn toasts(s: &GitBro, k: &Kit, t: Theme) -> Option<El> {
-    if s.effects.toasts.is_empty() {
+    let busy = s.busy_label();
+    if s.effects.toasts.is_empty() && busy.is_none() {
         return None;
     }
     let mut list = Vec::new();
+    if let Some(label) = busy {
+        let lead = el().size(16.0, 16.0).child(
+            rune::icon(&crate::icons::ARC, 16.0)
+                .color(k.c.icon_accent)
+                .looping(LoopSpec::rotation(0.9)),
+        );
+        list.push(
+            Toast::new("toast-busy", label.to_owned())
+                .lead(lead)
+                .build(k)
+                .radius(0.0),
+        );
+    }
     for msg in &s.effects.toasts {
         let id = msg.id;
         let (glyph, color) = if msg.ok {
@@ -290,20 +304,30 @@ pub(crate) fn toasts(s: &GitBro, k: &Kit, t: Theme) -> Option<El> {
         if let Some(detail) = &msg.detail {
             toast = toast.description(detail.clone());
         }
-        match msg.action {
-            Some(ToastAction::FixSsh) => {
-                toast = toast.action(k, "Fix SSH key…", true, |s: &mut GitBro, _tx| {
-                    s.open_ssh_fix();
-                });
-            }
-            None => {}
+        if let Some(ToastAction::FixSsh) = msg.action {
+            toast = toast.action(k, "Fix SSH key…", true, |s: &mut GitBro, _tx| {
+                s.open_ssh_fix();
+            });
         }
-        list.push(toast.build(k));
+        if let Some(full) = &msg.full {
+            let copy = full.clone();
+            toast = toast.action(
+                k,
+                "Copy details",
+                false,
+                move |s: &mut GitBro, tx: &mut Tx| {
+                    tx.copy(copy.clone());
+                    s.effects
+                        .toast("Details copied".into(), None, None, true, None);
+                },
+            );
+        }
+        list.push(toast.build(k).radius(0.0));
     }
     Some(
         col()
             .key("toast-region")
-            .pin(None, None, Some(24.0), Some(44.0))
+            .pin(None, None, Some(24.0), Some(24.0))
             .gap(12.0)
             .children(list),
     )

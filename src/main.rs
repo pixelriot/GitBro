@@ -22,7 +22,7 @@ use rune::{
     ScrollSpec, Shape, TextEdit, TextStyle, Transition, Tx, Waker, canvas, col, el, icon, row,
     text,
 };
-use rune_kit::{Kit, RollingText, TextArea, TextInput, Tooltip};
+use rune_kit::{Kit, RollingText, ScrollBar, ScrollBarStyle, TextArea, TextInput, Tooltip};
 use std::{
     borrow::Cow,
     collections::VecDeque,
@@ -40,7 +40,7 @@ const NODE: f32 = 6.0;
 const BAR: f32 = 2.0;
 const SIDEBAR_W: f32 = 240.0;
 const FILES_SIDEBAR_W: f32 = 320.0;
-const STATUS_H: f32 = 28.0;
+const REMOTE_CHECK_SECS: f64 = 10.0;
 const MAX_RECENT: usize = 10;
 
 enum Status {
@@ -240,9 +240,18 @@ pub(crate) struct GitBro {
     /// The repository being opened; an overlay covers the window until it has loaded.
     loading: Option<PathBuf>,
     /// Remote check or pull, drawn on the branch chip.
-    /// Checking is not `Status::Busy`: the status line stays as it was, and the chip
-    /// says "checking…". Git actions wait so they don't fight the fetch for the lock.
+    /// Checking is not `Status::Busy`: the chip says "checking…" for a visible check.
     watch: RemoteWatch,
+    /// Periodic background checks stay invisible and do not block git actions.
+    check_quiet: bool,
+    /// Consecutive failed remote checks, used for backoff.
+    check_failures: u32,
+    /// When the next periodic remote check is due, on the poll clock.
+    next_check: f64,
+    /// Whether the window currently has focus; periodic checks pause without it.
+    focused: bool,
+    /// A focus gain schedules the next remote check instead of firing one immediately.
+    focus_resumed: bool,
     /// Bumped for each check. A fetch that finishes late cannot overwrite a newer one.
     check_id: u64,
     /// Bumped when a git action starts. A check that began earlier drops its snapshot.
@@ -250,7 +259,8 @@ pub(crate) struct GitBro {
     /// Bumped when a remote check applies a snapshot, so an older reread cannot
     /// put stale ahead/behind counts back.
     snap_token: u64,
-    status_open: bool,
+    /// Latest poll clock, for scheduling checks from message handlers.
+    now: f64,
     start: Option<PathBuf>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
@@ -301,10 +311,15 @@ fn init() -> GitBro {
         no_repo: None,
         loading: None,
         watch: RemoteWatch::Idle,
+        check_quiet: false,
+        check_failures: 0,
+        next_check: 0.0,
+        focused: true,
+        focus_resumed: false,
         check_id: 0,
         op_gen: 0,
         snap_token: 0,
-        status_open: false,
+        now: 0.0,
         start: start_repo(),
         tx,
         rx,
@@ -357,7 +372,20 @@ impl GitBro {
     }
 
     pub(crate) fn branch_busy_for_fx(&self) -> bool {
-        matches!(self.watch, RemoteWatch::Checking | RemoteWatch::Pulling)
+        self.checking_visible() || self.watch == RemoteWatch::Pulling
+    }
+
+    /// A visible remote check is one the user should notice (open/switch), not the 10 s poll.
+    fn checking_visible(&self) -> bool {
+        self.watch == RemoteWatch::Checking && !self.check_quiet
+    }
+
+    /// The label of a running operation, shown as a compact toast while it runs.
+    pub(crate) fn busy_label(&self) -> Option<&str> {
+        match &self.status {
+            Status::Busy(msg) if self.loading.is_none() => Some(msg.as_str()),
+            _ => None,
+        }
     }
 
     fn toggle_fx_demo(&mut self) {
@@ -374,21 +402,17 @@ impl GitBro {
             )
         };
         self.effects
-            .toast(title.into(), Some(detail.into()), true, None);
-    }
-
-    /// The HEAD node glows and sprays sparks. One in flight starts over.
-    fn celebrate(&mut self) {
-        self.effects.shoot(effects::MARK_HEAD, ShotKind::HeadGlow);
+            .toast(title.into(), Some(detail.into()), None, true, None);
     }
 
     fn busy(&self) -> bool {
         matches!(self.status, Status::Busy(_))
     }
 
-    /// A git command is running, or a remote check holds the repository.
+    /// A git command is running, or a visible remote check holds the repository.
+    /// Quiet periodic checks do not block the UI; actions supersede them.
     fn git_busy(&self) -> bool {
-        self.busy() || self.watch == RemoteWatch::Checking
+        self.busy() || self.checking_visible()
     }
 
     fn wip_visible(&self) -> bool {
@@ -397,9 +421,7 @@ impl GitBro {
             .is_some_and(|v| matches!(&v.data, DetailData::Ready(d) if d.wip))
     }
 
-    /// A new message always starts collapsed to a single line.
     fn set_status(&mut self, status: Status) {
-        self.status_open = false;
         self.status = status;
         // The fix belongs to the failure on screen. An open dialog keeps it until it closes.
         if self.ssh_dialog.is_none() {
@@ -408,7 +430,11 @@ impl GitBro {
     }
 
     fn fail(&mut self, message: impl Into<String>) {
-        self.set_status(Status::Failed(message.into()));
+        let message = message.into();
+        self.set_status(Status::Failed(message.clone()));
+        let (title, detail, full) = toast_parts(&message, false);
+        let action = self.ssh_fix.as_ref().map(|_| effects::ToastAction::FixSsh);
+        self.effects.toast(title, detail, full, false, action);
     }
 
     fn history_scroll_key(&self) -> String {
@@ -471,6 +497,9 @@ impl GitBro {
 
     fn clear_repo(&mut self) {
         self.watch = RemoteWatch::Idle;
+        self.check_quiet = false;
+        self.check_failures = 0;
+        self.next_check = 0.0;
         self.snapshot = None;
         self.graph = Graph {
             rows: Vec::new(),
@@ -505,10 +534,10 @@ impl GitBro {
         });
     }
 
-    /// Fetches remote-tracking branches without moving HEAD. The branch chip says "checking…"
-    /// until the snapshot comes back. Skipped while a git command or another check is running.
-    fn start_check(&mut self) {
-        if self.git_busy() || self.watch != RemoteWatch::Idle {
+    /// Fetches remote-tracking branches without moving HEAD. A visible check shows
+    /// "checking…" until the snapshot comes back; a quiet periodic check stays silent.
+    fn start_check(&mut self, quiet: bool) {
+        if self.busy() || self.watch != RemoteWatch::Idle {
             return;
         }
         let Some(snapshot) = &self.snapshot else {
@@ -521,6 +550,7 @@ impl GitBro {
         self.check_id = self.check_id.wrapping_add(1);
         let id = self.check_id;
         let op_gen = self.op_gen;
+        self.check_quiet = quiet;
         self.watch = RemoteWatch::Checking;
         let tx = self.tx.clone();
         let waker = self.waker.clone();
@@ -560,6 +590,7 @@ impl GitBro {
         }
         self.op_gen = self.op_gen.wrapping_add(1);
         if kind == OpKind::Pull {
+            self.check_quiet = false;
             self.watch = RemoteWatch::Pulling;
         }
         self.set_status(Status::Busy(label.to_owned()));
@@ -797,6 +828,9 @@ impl GitBro {
         self.diff_epoch += 1;
         // Drop a check or reread that still belongs to the repository that was on screen.
         self.watch = RemoteWatch::Idle;
+        self.check_quiet = false;
+        self.check_failures = 0;
+        self.next_check = 0.0;
         self.snap_token = self.snap_token.wrapping_add(1);
         // Opening the repository already on screen is how a removed entry gets back on the list.
         if self
@@ -1043,7 +1077,7 @@ impl GitBro {
         }
     }
 
-    /// Esc: closes a dialog or the repository picker first, then the status details, then the diff view.
+    /// Esc: closes a dialog or the repository picker first, then the diff view.
     fn close_detail(&mut self, tx: &mut Tx) {
         if self.about_open {
             self.about_open = false;
@@ -1054,8 +1088,6 @@ impl GitBro {
         }
         if self.recent_open {
             self.recent_open = false;
-        } else if self.status_open {
-            self.status_open = false;
         } else {
             self.detail = None;
             self.end_amend();
@@ -1214,6 +1246,18 @@ impl GitBro {
 
     fn close_ssh_fix(&mut self) {
         self.ssh_dialog = None;
+        // Without the status bar, the toast is the way back into the key fix.
+        if self.ssh_fix.is_some() && matches!(self.status, Status::Failed(_)) {
+            let message = status_text(self);
+            let (title, detail, full) = toast_parts(&message, false);
+            self.effects.toast(
+                title,
+                detail,
+                full,
+                false,
+                Some(effects::ToastAction::FixSsh),
+            );
+        }
     }
 
     fn ssh_report(&self) -> Option<&Rc<ssh::Report>> {
@@ -1423,17 +1467,48 @@ fn on_key(s: &mut GitBro, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 }
 
+/// Wait before the next periodic check; failures back off so a broken remote is not hammered.
+fn check_delay(failures: u32) -> f64 {
+    match failures {
+        0 => REMOTE_CHECK_SECS,
+        1 => REMOTE_CHECK_SECS * 3.0,
+        _ => REMOTE_CHECK_SECS * 6.0,
+    }
+}
+
 fn on_focus(s: &mut GitBro, focused: bool, _tx: &mut Tx) {
+    s.focused = focused;
     if focused {
+        // Re-read the working tree without touching the network.
         s.refresh();
-        s.start_check();
+        // A refocus only restarts the 10 s timer; it never fires a check itself.
+        s.focus_resumed = true;
+    } else {
+        s.focus_resumed = false;
     }
 }
 
 fn poll(s: &mut GitBro, time: f64, tx: &mut Tx) -> bool {
+    s.now = time;
     let mut changed = false;
     while let Ok(msg) = s.rx.try_recv() {
         changed |= handle(s, msg, tx);
+    }
+    if s.focus_resumed {
+        s.next_check = time + check_delay(s.check_failures);
+        s.focus_resumed = false;
+    }
+    if s.focused
+        && time >= s.next_check
+        && s.watch == RemoteWatch::Idle
+        && !s.busy()
+        && s.login.is_none()
+        && s.ssh_dialog.is_none()
+    {
+        s.next_check = time + check_delay(s.check_failures);
+        if s.snapshot.as_ref().is_some_and(|snap| snap.has_remote) {
+            s.start_check(true);
+        }
     }
     if time >= s.next_theme_check {
         s.next_theme_check = time + 1.0;
@@ -1487,7 +1562,9 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                     s.set_snapshot(snapshot);
                     if !quiet {
                         s.set_status(Status::Idle);
-                        s.start_check();
+                        s.check_failures = 0;
+                        s.next_check = s.now + REMOTE_CHECK_SECS;
+                        s.start_check(false);
                     }
                     true
                 }
@@ -1523,13 +1600,17 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 return false;
             }
             s.watch = RemoteWatch::Idle;
+            s.check_quiet = false;
             if op_gen != s.op_gen || s.busy() {
+                s.next_check = s.now + check_delay(s.check_failures);
                 return true;
             }
             match result {
                 Ok(snapshot) => {
                     // Quiet rereads that started before this fetch must not restore old counts.
                     s.snap_token = s.snap_token.wrapping_add(1);
+                    s.check_failures = 0;
+                    s.next_check = s.now + REMOTE_CHECK_SECS;
                     s.set_snapshot(snapshot);
                     if matches!(&s.status, Status::Failed(msg) if msg.starts_with("Could not check the remote."))
                     {
@@ -1544,9 +1625,11 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                     if auth.is_some()
                         && (s.ssh_dialog.is_some() || shown == auth.as_ref().map(|a| &a.host))
                     {
+                        s.next_check = s.now + check_delay(s.check_failures.max(1));
                         return false;
                     }
-                    s.fail(format!("Could not check the remote.\n{err:#}"));
+                    let message = format!("Could not check the remote.\n{err:#}");
+                    s.set_status(Status::Failed(message.clone()));
                     s.ssh_fix = auth.map(|error| SshFix {
                         error,
                         report: None,
@@ -1554,6 +1637,15 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                         retry: None,
                         failed: None,
                     });
+                    let first = s.check_failures == 0;
+                    s.check_failures = s.check_failures.saturating_add(1);
+                    s.next_check = s.now + check_delay(s.check_failures);
+                    // Keep repeated background failures from spamming toasts.
+                    if first && s.ssh_dialog.is_none() {
+                        let (title, detail, full) = toast_parts(&message, false);
+                        let action = s.ssh_fix.as_ref().map(|_| effects::ToastAction::FixSsh);
+                        s.effects.toast(title, detail, full, false, action);
+                    }
                 }
             }
             true
@@ -1616,6 +1708,7 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
             };
             if s.watch == RemoteWatch::Pulling && same_repo {
                 s.watch = RemoteWatch::Idle;
+                s.check_quiet = false;
             }
             s.login_password = None;
             if !same_repo {
@@ -1673,7 +1766,6 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 s.commit.clear();
                 s.amend = false;
                 s.amend_prefill = None;
-                s.celebrate();
                 // The working-tree view closes in this same update. Don't slide the history back in.
                 tx.instant();
                 // A rewritten commit that is already on the remote can only be replaced there.
@@ -1681,9 +1773,7 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                     git::push(p, amend).context("Committed, but the push failed")
                 });
             }
-            if ok && matches!(kind, OpKind::Push) {
-                s.celebrate();
-            }
+            if ok && matches!(kind, OpKind::Push) {}
             op_feedback(s, fx_mark, ok);
             true
         }
@@ -1692,6 +1782,8 @@ fn handle(s: &mut GitBro, msg: Msg, tx: &mut Tx) -> bool {
                 (Ok(_), Ok(snapshot)) => {
                     s.set_snapshot(snapshot);
                     s.set_status(Status::Done("Git repository created.".into()));
+                    s.effects
+                        .toast("Git repository created".into(), None, None, true, None);
                 }
                 (Err(err), _) | (_, Err(err)) => s.fail(format!("{err:#}")),
             }
@@ -1745,10 +1837,10 @@ fn op_feedback(s: &mut GitBro, mark: Option<u32>, ok: bool) {
     if s.ssh_dialog.is_some() {
         return;
     }
-    let (message, _) = status_text(s);
-    let (title, detail) = toast_text(&message, ok);
+    let message = status_text(s);
+    let (title, detail, full) = toast_parts(&message, ok);
     let action = s.ssh_fix.as_ref().map(|_| effects::ToastAction::FixSsh);
-    s.effects.toast(title, detail, ok, action);
+    s.effects.toast(title, detail, full, ok, action);
 }
 
 /// Where a toast title gets cut off.
@@ -1758,7 +1850,7 @@ const TOAST_TITLE_CHARS: usize = 34;
 /// the first empty line, which is where git's raw output starts. A first line too long for
 /// the title is split after its first sentence or before a "what failed: why"; failing
 /// that, a plain "Done" or "Failed" leads and the whole line goes below.
-fn toast_text(message: &str, ok: bool) -> (String, Option<String>) {
+fn toast_parts(message: &str, ok: bool) -> (String, Option<String>, Option<String>) {
     let mut lines = message.trim().lines().map(str::trim);
     let first = lines.next().unwrap_or("");
     let mut detail: Vec<&str> = lines.take_while(|l| !l.is_empty()).collect();
@@ -1791,9 +1883,21 @@ fn toast_text(message: &str, ok: bool) -> (String, Option<String>) {
             }
         }
     };
-    detail.truncate(3);
+    detail.truncate(2);
     let detail = detail.join("\n");
-    (title, (!detail.is_empty()).then_some(detail))
+    let detail = (!detail.is_empty()).then_some(detail);
+    let shown = match &detail {
+        Some(d) => format!("{title}\n{d}"),
+        None => title.clone(),
+    };
+    let full = (message.trim() != shown.trim()).then(|| message.trim().to_owned());
+    (title, detail, full)
+}
+
+#[cfg(test)]
+fn toast_text(message: &str, ok: bool) -> (String, Option<String>) {
+    let (title, detail, _) = toast_parts(message, ok);
+    (title, detail)
 }
 
 // ---------------------------------------------------------------------------
@@ -1828,8 +1932,7 @@ fn view(s: &GitBro, cx: &mut Cx<GitBro>) -> El {
                 .min_h(0.0)
                 .child(sidebar)
                 .child(main),
-        )
-        .child(status_bar(s, k, t));
+        );
 
     if s.recent_open {
         recent_picker(s, k, t, &mut layers);
@@ -1886,6 +1989,14 @@ fn bold(style: TextStyle) -> TextStyle {
         weight: 700.0,
         ..style
     }
+}
+
+fn scroll_style(k: &Kit) -> ScrollBarStyle {
+    ScrollBarStyle::from_kit(k)
+        .thumb(k.c.border_strong)
+        .thumb_hover(k.c.text_accent)
+        .width(5.0)
+        .hover_width(8.0)
 }
 
 fn separator(t: Theme) -> El {
@@ -2077,15 +2188,14 @@ fn count_badge(k: &Kit, key: &str, arrow: &str, n: usize, color: Color) -> El {
 /// The second beat on the branch chip: activity first, otherwise how far behind.
 fn branch_note(s: &GitBro, behind: usize) -> Option<String> {
     match s.watch {
-        RemoteWatch::Checking => Some("checking…".into()),
+        RemoteWatch::Checking if !s.check_quiet => Some("checking…".into()),
         RemoteWatch::Pulling => Some("pulling…".into()),
-        RemoteWatch::Idle if behind > 0 => Some(format!("{behind} behind")),
-        RemoteWatch::Idle => None,
+        RemoteWatch::Idle | RemoteWatch::Checking if behind > 0 => Some(format!("{behind} behind")),
+        RemoteWatch::Idle | RemoteWatch::Checking => None,
     }
 }
 
 fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
-    let has_repo = s.snapshot.is_some();
     let busy = s.git_busy();
     let merging = s.snapshot.as_ref().is_some_and(|s| s.merging);
     let name = s
@@ -2098,11 +2208,11 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
             n.to_string_lossy().into_owned()
         });
     let branch = s.head_name().map(str::to_owned);
-    let (ahead, behind) = s
+    let behind = s
         .snapshot
         .as_ref()
         .and_then(|s| s.local.iter().find(|b| b.is_head))
-        .map_or((0, 0), |b| (b.ahead, b.behind));
+        .map_or(0, |b| b.behind);
 
     let repo_button = tool_button_bold(k, t, &ic::FOLDER, name, true, |s| s.show_recent())
         .child(icon(&ic::CHEVRON_DOWN, 12.0).color(t.c(t.subtext)));
@@ -2146,25 +2256,6 @@ fn toolbar(s: &GitBro, k: &Kit, t: Theme) -> El {
             s.run("Aborting merge…", OpKind::Plain, git::abort_merge)
         }));
     }
-
-    let mut pull = tool_button(k, t, &ic::PULL, "Pull", has_repo && !busy, |s| s.pull(None));
-    if behind > 0 {
-        pull = pull.child(count_badge(k, "behind-count", "↓", behind, t.c(t.accent)));
-    }
-    let mut push = tool_button(k, t, &ic::PUSH, "Push", has_repo && !busy, |s| s.push(None));
-    if ahead > 0 {
-        push = push.child(count_badge(k, "ahead-count", "↑", ahead, t.c(t.yellow)));
-    }
-    pull = pull.child(effects::slot(effects::MARK_PULL));
-    push = push.child(effects::slot(effects::MARK_PUSH));
-    if has_repo && !busy && behind > 0 {
-        pull = pull.child(effects::slot(effects::MARK_PULL_READY));
-    }
-    if has_repo && !busy && ahead > 0 {
-        push = push.child(effects::slot(effects::MARK_PUSH_READY));
-    }
-    cols.push(pull);
-    cols.push(push);
 
     col()
         .h(40.0)
@@ -2219,7 +2310,159 @@ fn section_title(
     } else {
         label.border(1.0, color).fill(color.alpha(0.08))
     };
-    col().w_full().px(8.0).pt(14.0).pb(6.0).child(label)
+    col().w_full().pt(14.0).pb(6.0).child(label)
+}
+
+/// A prominent button in the sidebar's sync footer.
+#[allow(clippy::too_many_arguments)]
+fn sync_button(
+    k: &Kit,
+    t: Theme,
+    icon_ref: &'static rune::Icon,
+    value: impl Into<String>,
+    enabled: bool,
+    active: bool,
+    color: Color,
+    on_press: impl Fn(&mut GitBro) + 'static,
+) -> El {
+    let value = value.into();
+    let ink = if !enabled {
+        t.c(t.subtext)
+    } else if active {
+        color
+    } else {
+        t.c(t.text)
+    };
+    let fill = if active {
+        color.alpha(0.14)
+    } else {
+        t.c(t.border)
+    };
+    let border = if active {
+        color.alpha(0.5)
+    } else {
+        t.c(t.border)
+    };
+    let mut e = row()
+        .h(36.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .px(8.0)
+        .gap(8.0)
+        .items_center()
+        .justify_center()
+        .role("button")
+        .label(value.clone())
+        .fill(fill)
+        .border(1.0, border)
+        .child(icon(icon_ref, 15.0).color(ink))
+        .child(text(value).font(bold(k.ty.ui)).color(ink));
+    if enabled {
+        let hover = if active {
+            color.alpha(0.24)
+        } else {
+            t.c(t.selected)
+        };
+        e = e
+            .cursor(Cursor::Pointer)
+            .hover(hover)
+            .press(hover)
+            .press_scale(0.96)
+            .on_press(on_press);
+    } else {
+        e = e.opacity(0.4);
+    }
+    e
+}
+
+/// The persistent branch and sync area at the bottom of the sidebar: current branch,
+/// ahead/behind counts, and large Pull/Push buttons.
+fn sync_footer(s: &GitBro, k: &Kit, t: Theme) -> Option<El> {
+    s.snapshot.as_ref()?;
+    let busy = s.git_busy();
+    let enabled = !busy;
+    let branch = s.head_name().unwrap_or("No branch");
+    let (ahead, behind) = s
+        .snapshot
+        .as_ref()
+        .and_then(|snap| snap.local.iter().find(|b| b.is_head))
+        .map_or((0, 0), |b| (b.ahead, b.behind));
+
+    let mut info = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(icon(&ic::BRANCH, 13.0).color(t.c(t.accent)))
+        .child(
+            text(branch.to_owned())
+                .font(bold(k.ty.ui))
+                .color(t.c(t.text))
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    let activity = match s.watch {
+        RemoteWatch::Checking if !s.check_quiet => Some("checking…"),
+        RemoteWatch::Pulling => Some("pulling…"),
+        RemoteWatch::Idle | RemoteWatch::Checking => None,
+    };
+    if let Some(note) = activity {
+        info = info
+            .child(text(note).font(xs(k)).color(t.c(t.accent)))
+            .child(effects::slot(effects::MARK_BRANCH));
+    } else {
+        if ahead > 0 {
+            info = info.child(count_badge(k, "ahead-count", "↑", ahead, t.c(t.yellow)));
+        }
+        if behind > 0 {
+            info = info.child(count_badge(k, "behind-count", "↓", behind, t.c(t.accent)));
+        }
+        if ahead == 0 && behind == 0 {
+            info = info.child(text("in sync").font(xs(k)).color(t.c(t.subtext)));
+        }
+    }
+
+    let mut pull = sync_button(
+        k,
+        t,
+        &ic::PULL,
+        "Pull",
+        enabled,
+        behind > 0,
+        t.c(t.accent),
+        |s| s.pull(None),
+    )
+    .child(effects::slot(effects::MARK_PULL));
+    let mut push = sync_button(
+        k,
+        t,
+        &ic::PUSH,
+        "Push",
+        enabled,
+        ahead > 0,
+        t.c(t.yellow),
+        |s| s.push(None),
+    )
+    .child(effects::slot(effects::MARK_PUSH));
+    if enabled && behind > 0 {
+        pull = pull.child(effects::slot(effects::MARK_PULL_READY));
+    }
+    if enabled && ahead > 0 {
+        push = push.child(effects::slot(effects::MARK_PUSH_READY));
+    }
+
+    Some(
+        col().w_full().child(separator(t)).child(
+            col().w_full().px(10.0).py(10.0).gap(8.0).child(info).child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .items_center()
+                    .child(pull)
+                    .child(push),
+            ),
+        ),
+    )
 }
 
 fn branch_sidebar(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) -> El {
@@ -2289,13 +2532,21 @@ fn branch_sidebar(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) -> El {
         .transition(Transition::none())
         .child(
             col()
-                .key("sidebar-scroll")
                 .grow(1.0)
+                .min_w(0.0)
                 .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(list),
+                .child(
+                    col()
+                        .key("sidebar-scroll")
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(list)
+                        .scroll_bar_styled(scroll_style(k)),
+                )
+                .children(sync_footer(s, k, t)),
         )
         .child(vseparator(t))
 }
@@ -2695,6 +2946,7 @@ fn history(s: &GitBro, cx: &mut Cx<GitBro>, k: &Kit, t: Theme) -> El {
                         },
                     ),
             )
+            .scroll_bar_styled(scroll_style(k))
     };
 
     let mut pane = col()
@@ -2813,7 +3065,6 @@ fn history_row(
                 .center()
                 .border(1.0, t.c(t.yellow))
                 .child(text("WIP").font(tiny(k)).color(t.c(t.yellow)))
-                .child(effects::slot(effects::MARK_WIP))
         }))
         .children(refs)
         .child(
@@ -2881,38 +3132,14 @@ fn history_row(
                 .truncate(),
         );
     }
-    // The HEAD effect goes last: unkeyed siblings are matched by position, and a child put in
-    // front of them would remount the whole row.
-    row_el
-        .child(
-            text(commit.short.clone())
-                .font(tiny(k).mono())
-                .color(t.c(t.subtext))
-                .w(64.0)
-                .min_w(64.0)
-                .pl(8.0),
-        )
-        .children((!wip && commit.refs.iter().any(|r| r.is_head)).then(|| {
-            let x = GRAPH_PAD + LANE_W * graph_row.lane as f32 + LANE_W / 2.0;
-            el().key("head-fx")
-                .absolute(x - 10.0, ROW_H / 2.0 - 10.0)
-                .size(20.0, 20.0)
-                .effect(effects::MARK_HEAD)
-                .effect_bleed(48.0)
-                .inert()
-                .transition(Transition::none())
-        }))
-        .children(selected.then(|| {
-            let x = GRAPH_PAD + LANE_W * graph_row.lane as f32 + LANE_W / 2.0;
-            el().key("selected-fx")
-                .absolute(x - 10.0, ROW_H / 2.0 - 10.0)
-                .size(20.0, 20.0)
-                .effect(effects::MARK_SELECTED)
-                .effect_data([graph_row.color as f32, 0.0, 0.0, 0.0])
-                .effect_bleed(36.0)
-                .inert()
-                .transition(Transition::none())
-        }))
+    row_el.child(
+        text(commit.short.clone())
+            .font(tiny(k).mono())
+            .color(t.c(t.subtext))
+            .w(64.0)
+            .min_w(64.0)
+            .pl(8.0),
+    )
 }
 
 fn graph_shape(t: Theme, row: &GraphRow, wip: bool) -> Shape {
@@ -3150,7 +3377,8 @@ fn files_sidebar(s: &GitBro, k: &Kit, t: Theme) -> El {
                             .on_press_tx(|s: &mut GitBro, tx: &mut Tx| s.close_detail(tx)),
                     ),
                 )
-                .child(body),
+                .child(body)
+                .children(sync_footer(s, k, t)),
         )
         .child(vseparator(t))
 }
@@ -3198,7 +3426,8 @@ fn file_list(s: &GitBro, k: &Kit, t: Theme, d: &Rc<CommitDetail>, view: &DetailV
                         file_row(s, &s.kit, s.theme, ix, file, selected == ix)
                     },
                 ),
-        );
+        )
+        .scroll_bar_styled(scroll_style(k));
 
     col()
         .grow(1.0)
@@ -3255,11 +3484,7 @@ fn file_row(s: &GitBro, k: &Kit, t: Theme, ix: usize, file: &FileDiff, selected:
         .gap(8.0)
         .items_center()
         .cursor(Cursor::Pointer)
-        .fill(if selected {
-            t.c(t.selected)
-        } else {
-            Color::TRANSPARENT
-        })
+        .fill(if selected { t.c(t.selected) } else { t.c(t.bg) })
         .hover(t.c(t.border))
         .on_press(move |s: &mut GitBro| s.select_file(ix))
         .child(
@@ -3327,7 +3552,7 @@ fn commit_panel(s: &GitBro, k: &Kit, t: Theme, d: &Rc<CommitDetail>) -> El {
     };
     let amend_on = s.amend;
 
-    let mut content = col().padding(8.0).gap(8.0).w_full();
+    let mut content = col().px(16.0).py(10.0).gap(8.0).w_full();
     if can_amend {
         content = content.child(
             row()
@@ -3542,6 +3767,8 @@ fn commit_meta(k: &Kit, t: Theme, d: &Rc<CommitDetail>) -> El {
                     .on_press_tx(move |s: &mut GitBro, tx: &mut Tx| {
                         tx.copy(&full);
                         s.set_status(Status::Done("Hash copied".into()));
+                        s.effects
+                            .toast("Hash copied".into(), None, None, true, None);
                     })
                     .child(text(short).font(tiny(k).mono()).color(t.c(t.accent)))
                     .child(icon(&ic::COPY, 12.0).color(t.c(t.accent))),
@@ -3556,7 +3783,8 @@ fn commit_meta(k: &Kit, t: Theme, d: &Rc<CommitDetail>) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(text(d.body.clone()).font(k.ty.ui).color(t.c(t.text)).wrap()),
+                .child(text(d.body.clone()).font(k.ty.ui).color(t.c(t.text)).wrap())
+                .scroll_bar_styled(scroll_style(k)),
         );
     }
     col().w_full().child(inner).child(separator(t))
@@ -3637,6 +3865,7 @@ fn diff_pane(
                         move |s: &GitBro, ix| diff_row(s, &s.kit, s.theme, ix, content_w),
                     ),
             )
+            .scroll_bar_styled(scroll_style(k))
     };
 
     col()
@@ -3873,6 +4102,7 @@ fn recent_picker(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
                     .enumerate()
                     .map(|(ix, path)| picker_row(s, k, t, ix, path, &mut tips)),
             )
+            .scroll_bar_styled(scroll_style(k))
     };
 
     let footer = row()
@@ -4462,7 +4692,8 @@ fn ssh_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
                             stick_bottom: false,
                         })
                         .border(1.0, t.c(t.border))
-                        .children(rows),
+                        .children(rows)
+                        .scroll_bar_styled(scroll_style(k)),
                 );
             }
             let selected = report.keys.get(dialog.selected);
@@ -4513,6 +4744,7 @@ fn ssh_view(s: &GitBro, k: &Kit, t: Theme, layers: &mut Vec<El>) {
                         s.effects.toast(
                             "Public key copied".into(),
                             Some(format!("{name}.pub, ready to paste into your account.")),
+                            None,
                             true,
                             None,
                         );
@@ -4601,113 +4833,14 @@ fn ssh_key_row(k: &Kit, t: Theme, ix: usize, key: &ssh::KeyPair, selected: bool)
 }
 
 // ---------------------------------------------------------------------------
-// Status bar
+// Status messages (shown as toasts)
 // ---------------------------------------------------------------------------
 
-fn status_text(s: &GitBro) -> (String, Color) {
-    let t = s.theme;
+fn status_text(s: &GitBro) -> String {
     match &s.status {
-        Status::Idle => (String::new(), t.c(t.subtext)),
-        // The loading overlay already says it.
-        Status::Busy(_) if s.loading.is_some() => (String::new(), t.c(t.subtext)),
-        Status::Busy(msg) => (msg.clone(), t.c(t.accent)),
-        Status::Done(msg) => (msg.clone(), t.c(t.green)),
-        Status::Failed(msg) => (msg.clone(), t.c(t.red)),
+        Status::Idle => String::new(),
+        Status::Busy(msg) | Status::Done(msg) | Status::Failed(msg) => msg.clone(),
     }
-}
-
-/// Opens the SSH dialog. Its own press keeps the status bar from folding in or out.
-fn ssh_fix_button(k: &Kit, t: Theme) -> El {
-    row()
-        .key("ssh-fix")
-        .h(20.0)
-        .px(8.0)
-        .gap(4.0)
-        .items_center()
-        .role("button")
-        .label("Fix SSH key…")
-        .cursor(Cursor::Pointer)
-        .border(1.0, t.c(t.border))
-        .hover(t.c(t.selected))
-        .on_press(|s: &mut GitBro| s.open_ssh_fix())
-        .child(icon(&ic::KEY, 12.0).color(t.c(t.accent)))
-        .child(text("Fix SSH key…").font(xs(k)).color(t.c(t.text)))
-}
-
-fn status_bar(s: &GitBro, k: &Kit, t: Theme) -> El {
-    let (value, color) = status_text(s);
-    let first = value
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_owned();
-    let has_more = matches!(s.status, Status::Done(_) | Status::Failed(_))
-        && (value.trim().lines().count() > 1 || value.chars().count() > 100);
-    let open = has_more && s.status_open;
-    let fixable = s.ssh_fix.is_some() && matches!(s.status, Status::Failed(_));
-
-    let bar = if open {
-        col()
-            .key("status-scroll")
-            .w_full()
-            .min_h(STATUS_H)
-            .max_h(240.0)
-            .scroll(ScrollSpec {
-                stick_bottom: false,
-            })
-            .on_press(|s: &mut GitBro| s.status_open = false)
-            .child(
-                row()
-                    .w_full()
-                    .px(12.0)
-                    .py(8.0)
-                    .gap(12.0)
-                    .items_start()
-                    .child(
-                        text(value.trim().to_owned())
-                            .font(xs(k))
-                            .color(color)
-                            .wrap()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
-                    .children(fixable.then(|| ssh_fix_button(k, t)))
-                    .child(text("Details ▾").font(xs(k)).color(t.c(t.subtext))),
-            )
-    } else {
-        let mut bar = row()
-            .key("status")
-            .w_full()
-            .h(STATUS_H)
-            .px(12.0)
-            .gap(12.0)
-            .items_center()
-            .child(
-                text(first)
-                    .font(xs(k))
-                    .color(color)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .truncate(),
-            );
-        if fixable {
-            bar = bar.child(ssh_fix_button(k, t));
-        }
-        if has_more {
-            bar = bar
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut GitBro| s.status_open = true)
-                .child(text("Details ▴").font(xs(k)).color(t.c(t.subtext)));
-        }
-        bar
-    };
-
-    col()
-        .w_full()
-        .fill(t.c(t.surface))
-        .child(separator(t))
-        .child(bar)
 }
 
 // ---------------------------------------------------------------------------
@@ -4784,6 +4917,11 @@ fn main() {
     // git and ssh start this binary to ask for a login; see `askpass`.
     askpass::run_if_helper();
     rune::set_app_id("gitbro");
+    let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    if !argv.iter().any(|a| a == "--scroll-bars") {
+        argv.push("--scroll-bars".into());
+        argv.push("always".into());
+    }
     rune::App::new(AppSpec::<GitBro> {
         families: ("Inter", mono_family()),
         setup: Some(setup),
@@ -4791,6 +4929,7 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new("GitBro", (1280.0, 800.0), init, view)
     })
+    .args(argv)
     .on_focus(on_focus)
     .compositor(fx::Gfx::default())
     .run();
